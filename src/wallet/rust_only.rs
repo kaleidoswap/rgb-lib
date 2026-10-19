@@ -705,16 +705,8 @@ fn psbt_op_check_commitment(
             "does not commit this wallet's staged transitions"
         )));
     }
-    let source = mpc::MultiSource {
-        min_depth: output
-            .mpc_min_tree_depth()
-            .map(u5::with)
-            .unwrap_or(MPC_MINIMAL_DEPTH),
-        messages,
-        static_entropy: output.mpc_entropy(),
-    };
-    let merkle_tree = mpc::MerkleTree::try_commit(&source)
-        .map_err(|e| invalid(format!("has an invalid RGB MPC tree: {e}")))?;
+    let merkle_tree =
+        bounded_mpc_tree(psbt_mpc_min_depth(output)?, messages, output.mpc_entropy())?;
     let expected_script = ScriptBuf::new_op_return(merkle_tree.commit_id().to_byte_array());
     if psbt.unsigned_tx.output[opret_idx].script_pubkey != expected_script {
         return Err(invalid(s!(
@@ -5896,6 +5888,114 @@ mod tests {
         // no commitment at all on that output
         assert!(matches!(
             psbt_op_check_commitment(&Psbt::from_unsigned_tx(staged_tx()).unwrap(), 0, &expected),
+            Err(Error::InvalidColoringInfo { .. })
+        ));
+    }
+
+    /// `psbt` with its OP_RETURN (vout 0) carrying `depth` as the MPC minimum tree depth key.
+    fn with_mpc_min_depth(mut psbt: Psbt, depth: u8) -> Psbt {
+        use psrgbt::RgbPropKeyExt;
+        psbt.outputs[0].proprietary.insert(
+            bdk_wallet::bitcoin::psbt::raw::ProprietaryKey::mpc_min_tree_depth(),
+            vec![depth],
+        );
+        psbt
+    }
+
+    /// A counterparty-chosen MPC depth must be refused, never panic (`u5::with` asserts <= 31) nor
+    /// walk a 2^depth tree.
+    fn assert_mpc_depth_refused(depth: u8) {
+        let ours = (
+            mpc::ProtocolId::from([1u8; 32]),
+            mpc::Message::from([2u8; 32]),
+        );
+        let psbt = with_mpc_min_depth(committed_psbt_with_messages(&[ours]), depth);
+        let result = psbt_op_check_commitment(&psbt, 0, &BTreeMap::from([ours]));
+        assert!(
+            matches!(result, Err(Error::InvalidColoringInfo { ref details }) if details.contains("depth")),
+            "MPC depth {depth} must be refused; got {result:?}"
+        );
+    }
+
+    #[test]
+    fn psbt_op_commitment_check_refuses_mpc_depth_32() {
+        assert_mpc_depth_refused(32);
+    }
+
+    #[test]
+    fn psbt_op_commitment_check_refuses_mpc_depth_255() {
+        assert_mpc_depth_refused(255);
+    }
+
+    #[test]
+    fn psbt_op_commitment_check_refuses_mpc_depth_over_cap() {
+        assert_mpc_depth_refused(MAX_PSBT_MPC_TREE_DEPTH + 1);
+        assert_mpc_depth_refused(28);
+    }
+
+    #[test]
+    fn psbt_mpc_min_depth_bounds_the_psbt_key() {
+        // every output, as the finalize path (`check_psbt_mpc_commit_bounds`) checks them
+        let psbt_check_mpc_min_depths = |psbt: &Psbt| {
+            psbt.outputs
+                .iter()
+                .try_for_each(|output| psbt_mpc_min_depth(output).map(|_| ()))
+        };
+        let psbt = Psbt::from_unsigned_tx(staged_tx()).unwrap();
+        // absent key: the rgb-std default
+        assert_eq!(
+            psbt_mpc_min_depth(&psbt.outputs[0]).unwrap(),
+            MPC_MINIMAL_DEPTH
+        );
+        psbt_check_mpc_min_depths(&psbt).unwrap();
+        for depth in [0, 3, MAX_PSBT_MPC_TREE_DEPTH] {
+            let planted = with_mpc_min_depth(psbt.clone(), depth);
+            assert_eq!(
+                psbt_mpc_min_depth(&planted.outputs[0]).unwrap(),
+                u5::with(depth)
+            );
+            psbt_check_mpc_min_depths(&planted).unwrap();
+        }
+        for depth in [MAX_PSBT_MPC_TREE_DEPTH + 1, 31, 32, 255] {
+            let planted = with_mpc_min_depth(psbt.clone(), depth);
+            assert!(matches!(
+                psbt_mpc_min_depth(&planted.outputs[0]),
+                Err(Error::InvalidColoringInfo { .. })
+            ));
+            assert!(matches!(
+                psbt_check_mpc_min_depths(&planted),
+                Err(Error::InvalidColoringInfo { .. })
+            ));
+        }
+        // any output, not only the OP_RETURN one
+        let mut planted = psbt.clone();
+        planted.outputs[2] = with_mpc_min_depth(psbt, 32).outputs[0].clone();
+        assert!(matches!(
+            psbt_check_mpc_min_depths(&planted),
+            Err(Error::InvalidColoringInfo { .. })
+        ));
+    }
+
+    #[test]
+    fn psbt_op_commitment_check_honors_an_in_bounds_mpc_depth() {
+        use psrgbt::DbcPsbtProof;
+        let ours = (
+            mpc::ProtocolId::from([1u8; 32]),
+            mpc::Message::from([2u8; 32]),
+        );
+        // committed at depth 5 by the finalizer: the check must rebuild the same tree
+        let mut psbt = with_mpc_min_depth(Psbt::from_unsigned_tx(staged_tx()).unwrap(), 5);
+        let output = &mut psbt.outputs[0];
+        output.set_opret_host();
+        output.set_mpc_entropy(42).unwrap();
+        output.set_mpc_message(ours.0, ours.1).unwrap();
+        OpretProof::dbc_commit(&mut psbt).unwrap();
+        let tree = psbt_op_check_commitment(&psbt, 0, &BTreeMap::from([ours])).unwrap();
+        assert_eq!(tree.depth(), u5::with(5));
+        // the same commitment rebuilt at another depth no longer matches the OP_RETURN
+        let relabeled = with_mpc_min_depth(psbt, 4);
+        assert!(matches!(
+            psbt_op_check_commitment(&relabeled, 0, &BTreeMap::from([ours])),
             Err(Error::InvalidColoringInfo { .. })
         ));
     }
