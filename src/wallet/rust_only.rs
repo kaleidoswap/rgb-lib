@@ -2300,10 +2300,13 @@ impl Wallet {
         for (contract_id, by_outpoint) in spent {
             let asset_id = contract_id.to_string();
             let asset_schema = AssetSchema::get_from_contract_id(*contract_id, runtime)?;
+            // the coloring moves the spent allocations with a transfer transition, which is what
+            // listing an outgoing transfer reads back
             let asset_transfer = DbAssetTransferActMod {
                 user_driven: ActiveValue::Set(true),
                 batch_transfer_idx: ActiveValue::Set(batch_transfer_idx),
                 asset_id: ActiveValue::Set(Some(asset_id)),
+                transition_type: ActiveValue::Set(Some(TypeOfTransition::Transfer)),
                 ..Default::default()
             };
             let asset_transfer_idx = txn.set_asset_transfer(asset_transfer)?;

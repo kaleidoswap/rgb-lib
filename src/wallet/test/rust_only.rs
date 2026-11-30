@@ -77,10 +77,9 @@ fn success() {
             .iter()
             .any(|o| o.script_pubkey.is_op_return())
     );
-    // the RGB data are removed once committed
-    assert!(psbt.proprietary.is_empty());
-    assert!(psbt.inputs.iter().all(|i| i.proprietary.is_empty()));
-    assert!(psbt.outputs.iter().all(|o| o.proprietary.is_empty()));
+    // unlike upstream, the fork keeps the RGB data once committed: a counterparty finalizing a
+    // staged PSBT rebuilds the fascia from them
+    assert!(!psbt.proprietary.is_empty());
     let vout = vout + 1;
 
     // check fascia
@@ -394,10 +393,9 @@ fn color_psbt_uda() {
             .iter()
             .any(|o| o.script_pubkey.is_op_return())
     );
-    // the RGB data are removed once committed
-    assert!(psbt.proprietary.is_empty());
-    assert!(psbt.inputs.iter().all(|i| i.proprietary.is_empty()));
-    assert!(psbt.outputs.iter().all(|o| o.proprietary.is_empty()));
+    // unlike upstream, the fork keeps the RGB data once committed: a counterparty finalizing a
+    // staged PSBT rebuilds the fascia from them
+    assert!(!psbt.proprietary.is_empty());
     assert!(
         psbt.unsigned_tx
             .output

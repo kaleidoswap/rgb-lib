@@ -327,7 +327,8 @@ fn restore_removes_stale_runtime_locks_from_legacy_backups() {
     };
     use std::io::Write;
     let (_dir, mut wallet, keys) = local_wallet();
-    let address = wallet.get_address().unwrap();
+    // reveal an address before the snapshot, so the restore has derivation state to carry
+    wallet.get_address().unwrap();
     let (bytes, _) = wallet.create_vss_snapshot().unwrap();
     let mut zip = zip::ZipWriter::new_append(std::io::Cursor::new(bytes)).unwrap();
     zip.start_file(
@@ -373,7 +374,9 @@ fn restore_removes_stale_runtime_locks_from_legacy_backups() {
         Some(keys.mnemonic),
     )
     .unwrap();
-    assert_eq!(loaded.get_address().unwrap(), address);
+    // get_address derives a new address on each call: the restored wallet picks up the derivation
+    // where the snapshot left it, as the original wallet does
+    assert_eq!(loaded.get_address().unwrap(), wallet.get_address().unwrap());
 }
 
 #[test]
