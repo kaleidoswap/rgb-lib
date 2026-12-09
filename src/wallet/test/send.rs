@@ -14631,3 +14631,175 @@ fn other_assets_amounts_past_u64() {
     );
     assert_eq!(rcv_party.get_asset_balance(&asset.asset_id).settled, AMOUNT);
 }
+
+/// `send_begin_excluding` never spends an excluded UTXO: not as an asset input, not as an extra
+/// input pulled in for fees and not as a change destination, while `send_begin` keeps selecting
+/// the UTXOs with the smallest amounts first.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn begin_excluding() {
+    initialize();
+
+    let amount: u64 = 66;
+
+    // wallets
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+
+    // issue the asset to 3 UTXOs, one allocation each
+    let asset = party.issue_asset_nia(Some(&[AMOUNT, AMOUNT * 2, AMOUNT * 3]));
+    let unspents = party.list_unspents(true);
+    let holding = |amt: u64| -> Outpoint {
+        unspents
+            .iter()
+            .find(|u| {
+                u.rgb_allocations.iter().any(|a| {
+                    a.asset_id.as_ref() == Some(&asset.asset_id)
+                        && a.assignment == Assignment::Fungible(amt)
+                })
+            })
+            .unwrap()
+            .utxo
+            .outpoint
+            .clone()
+    };
+    let (small, mid, large) = (holding(AMOUNT), holding(AMOUNT * 2), holding(AMOUNT * 3));
+    let free: Vec<Outpoint> = unspents
+        .iter()
+        .filter(|u| u.utxo.colorable && u.rgb_allocations.is_empty() && u.pending_blinded == 0)
+        .map(|u| u.utxo.outpoint.clone())
+        .collect();
+    assert!(!free.is_empty());
+
+    let receive_data = rcv_party.blind_receive();
+    let recipient_map = HashMap::from([(
+        asset.asset_id.clone(),
+        vec![Recipient {
+            assignment: Assignment::Fungible(amount),
+            recipient_id: receive_data.recipient_id.clone(),
+            public_key: None,
+            expiration_timestamp: None,
+            encryption: Encryption::Unsupported,
+            witness_data: None,
+            transport_endpoints: vec![],
+        }],
+    )]);
+    let psbt_inputs = |psbt: &str| -> HashSet<Outpoint> {
+        Psbt::from_str(psbt)
+            .unwrap()
+            .unsigned_tx
+            .input
+            .iter()
+            .map(|i| Outpoint::from(i.previous_output))
+            .collect()
+    };
+    let begin = |party: &mut SinglesigParty, exclude: Vec<Outpoint>, dry_run: bool| {
+        party.wallet.send_begin_excluding(
+            party.online,
+            recipient_map.clone(),
+            true,
+            FEE_RATE,
+            MIN_CONFIRMATIONS,
+            default_send_expiration(),
+            None,
+            dry_run,
+            None,
+            exclude,
+        )
+    };
+
+    // without an exclusion the smallest allocation is spent, as send_begin does
+    let plain = party
+        .wallet
+        .send_begin(
+            party.online,
+            recipient_map.clone(),
+            true,
+            FEE_RATE,
+            MIN_CONFIRMATIONS,
+            default_send_expiration(),
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+    let inputs = psbt_inputs(&plain.psbt);
+    assert!(inputs.contains(&small));
+    assert!(!inputs.contains(&mid) && !inputs.contains(&large));
+    let inputs = psbt_inputs(&begin(&mut party, vec![], true).unwrap().psbt);
+    assert!(inputs.contains(&small));
+
+    // an outpoint the wallet doesn't own changes nothing
+    let foreign = Outpoint {
+        txid: s!("0000000000000000000000000000000000000000000000000000000000000001"),
+        vout: 0,
+    };
+    let inputs = psbt_inputs(&begin(&mut party, vec![foreign], true).unwrap().psbt);
+    assert!(inputs.contains(&small));
+
+    // excluding every free UTXO too leaves the fees and the change to the chosen UTXO and the
+    // BTC change output
+    let mut exclude = vec![small.clone(), mid.clone()];
+    exclude.extend(free.iter().cloned());
+    let inputs = psbt_inputs(&begin(&mut party, exclude, true).unwrap().psbt);
+    assert_eq!(inputs, HashSet::from([large.clone()]));
+
+    // excluding the smaller allocations spends the large one, and nothing excluded
+    let begun = begin(&mut party, vec![small.clone(), mid.clone()], false).unwrap();
+    let inputs = psbt_inputs(&begun.psbt);
+    assert!(inputs.contains(&large));
+    assert!(!inputs.contains(&small) && !inputs.contains(&mid));
+    let signed = party.wallet.sign_psbt(begun.psbt, None).unwrap();
+    let txid = party.wallet.send_end(party.online, signed).unwrap().txid;
+    mine(false);
+    party.wait_for_transfer_status_sender(Some(&asset.asset_id), &txid, TransferStatus::Settled);
+
+    // the excluded UTXOs still hold their allocations, the change landed elsewhere
+    let unspents = party.list_unspents(true);
+    let allocation = |outpoint: &Outpoint| -> Option<Vec<Assignment>> {
+        unspents
+            .iter()
+            .find(|u| &u.utxo.outpoint == outpoint)
+            .map(|u| {
+                u.rgb_allocations
+                    .iter()
+                    .map(|a| a.assignment.clone())
+                    .collect()
+            })
+    };
+    assert_eq!(allocation(&small), Some(vec![Assignment::Fungible(AMOUNT)]));
+    assert_eq!(
+        allocation(&mid),
+        Some(vec![Assignment::Fungible(AMOUNT * 2)])
+    );
+    assert_eq!(allocation(&large), None);
+    assert_eq!(
+        party.get_asset_balance(&asset.asset_id).settled,
+        AMOUNT * 6 - amount
+    );
+
+    // nothing to spend once every UTXO holding the asset is excluded
+    let all: Vec<Outpoint> = unspents
+        .iter()
+        .filter(|u| {
+            u.rgb_allocations
+                .iter()
+                .any(|a| a.asset_id.as_ref() == Some(&asset.asset_id))
+        })
+        .map(|u| u.utxo.outpoint.clone())
+        .collect();
+    let result = begin(&mut party, all, true);
+    assert_matches!(result, Err(Error::InsufficientAssignments { .. }));
+
+    // a malformed TXID is refused, not ignored
+    let result = begin(
+        &mut party,
+        vec![Outpoint {
+            txid: s!("not a txid"),
+            vout: 0,
+        }],
+        true,
+    );
+    assert_matches!(result, Err(Error::InvalidTxid));
+}

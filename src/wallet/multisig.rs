@@ -2532,6 +2532,7 @@ impl MultisigWallet {
             Some(sender_transport_endpoint),
             true,
             None,
+            &[],
         )?;
         let res = self.post_operation(
             &txn,
