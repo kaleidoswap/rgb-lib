@@ -39,6 +39,7 @@ fn scenario_1_chunked_encrypted_backup_upload_and_restore() {
             Some(online_b),
             None,
             Assignment::Fungible(send_amount),
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,

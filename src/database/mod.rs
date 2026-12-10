@@ -424,8 +424,7 @@ impl RgbLibDatabase {
 
 pub struct DbTxn {
     txn: Option<DatabaseTransaction>,
-    /// Callbacks run only if the transaction commits, to discard the crash-recovery copies of
-    /// data the commit has just made durable.
+    /// Callbacks run only if the transaction commits (see [Self::on_commit]).
     on_commit: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     #[cfg(feature = "vss")]
     _state_guard: Option<crate::wallet::utils::WalletStateGuard>,
@@ -902,12 +901,13 @@ impl DbTxn {
         .collect())
     }
 
-    /// The transfers of incoming batch transfers to the recipient ID `recipient_id`.
+    /// The transfers of incoming batch transfers to the recipient ID `recipient_id`, along with
+    /// their batch transfer.
     #[cfg(feature = "_online")]
     pub(crate) fn get_incoming_transfers_by_recipient_id(
         &self,
         recipient_id: &str,
-    ) -> Result<Vec<DbTransfer>, Error> {
+    ) -> Result<Vec<(DbTransfer, DbBatchTransfer)>, Error> {
         Ok(block_on(
             Transfer::find()
                 .join(JoinType::InnerJoin, transfer::Relation::AssetTransfer.def())
@@ -917,8 +917,12 @@ impl DbTxn {
                 )
                 .filter(transfer::Column::RecipientId.eq(recipient_id))
                 .filter(batch_transfer::Column::Incoming.eq(true))
+                .select_also(BatchTransfer)
                 .all(self.inner()),
-        )?)
+        )?
+        .into_iter()
+        .map(|(t, b)| (t, b.expect("should be connected")))
+        .collect())
     }
 
     pub(crate) fn get_media(&self, media_idx: i32) -> Result<Option<DbMedia>, Error> {
@@ -930,6 +934,18 @@ impl DbTxn {
             Media::find()
                 .filter(media::Column::Digest.eq(digest))
                 .one(self.inner()),
+        )?)
+    }
+
+    #[cfg(feature = "_online")]
+    pub(crate) fn get_colorings_by_txo_idxs(
+        &self,
+        txo_idxs: Vec<i32>,
+    ) -> Result<Vec<DbColoring>, Error> {
+        Ok(block_on(
+            Coloring::find()
+                .filter(coloring::Column::TxoIdx.is_in(txo_idxs))
+                .all(self.inner()),
         )?)
     }
 
@@ -1412,9 +1428,9 @@ impl DbTxn {
         let txos_allocations = self.get_rgb_allocations(
             txos,
             Some(colorings),
-            Some(batch_transfers.clone()),
-            Some(asset_transfers.clone()),
-            Some(transfers.clone()),
+            Some(batch_transfers),
+            Some(asset_transfers),
+            Some(transfers),
         )?;
 
         let mut allocations: Vec<LocalRgbAllocation> = vec![];
@@ -1436,33 +1452,11 @@ impl DbTxn {
             .map(|a| u128::from(a.assignment.main_amount()))
             .sum();
 
-        let allocations_pending_incoming: u128 = ass_allocations
+        let ass_pending_incoming: u128 = ass_allocations
             .iter()
             .filter(|a| !a.txo_spent && a.incoming && a.status.pending())
             .map(|a| u128::from(a.assignment.main_amount()))
             .sum();
-        let witness_pending: u128 = transfers
-            .iter()
-            .filter(|t| matches!(t.recipient_type, Some(RecipientTypeFull::Witness { .. })))
-            .filter_map(|t| {
-                let (at, bt) = t.related_transfers(&asset_transfers, &batch_transfers);
-                if bt.incoming && bt.status.waiting_confirmations() {
-                    // filter for asset ID (always present in WaitingConfirmations status)
-                    if at.asset_id.unwrap() != asset_id {
-                        return None;
-                    }
-                    Some(u128::from(
-                        t.requested_assignment
-                            .as_ref()
-                            .map(|a| a.main_amount())
-                            .unwrap_or(0),
-                    ))
-                } else {
-                    None
-                }
-            })
-            .sum();
-        let ass_pending_incoming = allocations_pending_incoming + witness_pending;
         let ass_pending_outgoing: u128 = ass_allocations
             .iter()
             .filter(|a| !a.incoming && a.status.pending())

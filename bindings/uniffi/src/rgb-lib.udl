@@ -32,7 +32,8 @@ namespace rgb_lib {
 
   [Throws=RgbLibError]
   RgbInspection inspect_fascia(string psbt, string fascia_path, u64? entropy,
-    u64 max_fascia_size, u32 max_bundles, BitcoinNetwork bitcoin_network);
+    u64 max_fascia_size, u32 max_bundles, BitcoinNetwork bitcoin_network,
+    record<string, AssetSchema>? asset_schemas);
 
   [Throws=RgbLibError]
   ConsignmentValidation validate_consignment(string consignment_path,
@@ -54,6 +55,7 @@ interface RgbLibError {
   UnsafeTransferHistory(string details);
   AllocationsAlreadyAvailable();
   AssetAlreadyKnown(string asset_id);
+  AssetIdMismatch(string expected, string actual);
   AssetNotFound(string asset_id);
   BatchTransferNotFound(i32 idx);
   BitcoinNetworkMismatch();
@@ -178,6 +180,7 @@ interface RgbLibError {
   NoMaxAllocationsPerUtxo();
   NoMedia();
   NoMintRights();
+  NoReceiveAmount();
   NoRejectListResolver();
   NoSupportedSchemas();
   NoValidTransportEndpoint();
@@ -199,6 +202,7 @@ interface RgbLibError {
   RestClientBuild(string details);
   RestoredBackupInconsistent(string details);
   RgbInspection(string details);
+  SendCancelled();
   SignedTxCleared();
   TooHighInflationAmounts();
   TooHighIssuanceAmounts();
@@ -220,12 +224,21 @@ interface RgbLibError {
   UnsupportedSchema(AssetSchema asset_schema);
   UnsupportedTransportType();
   UnsupportedWalletManifestVersion(string version);
+  WalletAlreadyOpen(string path);
   WalletDirAlreadyExists(string path);
+  WalletRestoreIncomplete(string path);
   WalletSettingMismatch(string setting, string expected, string provided);
   WatchOnly();
   WitnessOutputMismatch(string details);
   WrongOperation(string txid);
   WrongPassword();
+};
+
+[Remote]
+enum ReceiveAmountPolicy {
+  "Whatever",
+  "Exact",
+  "AtLeast",
 };
 
 [Remote]
@@ -805,6 +818,7 @@ dictionary Transfer {
   i64 updated_at;
   TransferStatus status;
   Assignment? requested_assignment;
+  ReceiveAmountPolicy? receive_amount_policy;
   sequence<Assignment> assignments;
   TransferKind kind;
   string? txid;
@@ -1062,6 +1076,7 @@ dictionary RgbOperationInfo {
   u32 committed_transition_count;
   u32 committed_input_count;
   sequence<RgbTransitionInfo> transitions;
+  AssetSchema? checked_schema;
 };
 
 [Remote]
@@ -1274,10 +1289,11 @@ dictionary RgbGenesisInfo {
   sequence<RgbOutputInfo> outputs;
 };
 
-[Remote]
 dictionary ValidationOptions {
   BitcoinNetwork bitcoin_network;
   string? offchain_txid;
+  string? expected_asset_id;
+  BundleFilter? inspect;
 };
 
 dictionary ConsignmentValidation {
@@ -1288,6 +1304,7 @@ dictionary ConsignmentValidation {
   u32? safe_height;
   sequence<ValidatedWitness> witnesses;
   sequence<ValidationWarning> warnings;
+  ConsignmentInspection? inspection;
 };
 
 dictionary ValidatedWitness {
@@ -1298,7 +1315,7 @@ dictionary ValidatedWitness {
 
 [Enum]
 interface WitnessValidationStatus {
-  Mined(u32 height, i64 timestamp);
+  Mined(u32 height, i64 timestamp, string? block_hash);
   Tentative();
   Ignored();
   Archived();
@@ -1430,13 +1447,15 @@ interface Wallet {
 
   [Throws=RgbLibError]
   ReceiveData blind_receive(
-    Online? online, string? asset_id, Assignment assignment, u64 expiration_timestamp,
+    Online? online, string? asset_id, Assignment assignment,
+    ReceiveAmountPolicy receive_amount_policy, u64 expiration_timestamp,
     sequence<string> transport_endpoints, u8 min_confirmations, Encryption? encryption,
     u32? quota);
 
   [Throws=RgbLibError]
   ReceiveData witness_receive(
-    Online? online, string? asset_id, Assignment assignment, u64 expiration_timestamp,
+    Online? online, string? asset_id, Assignment assignment,
+    ReceiveAmountPolicy receive_amount_policy, u64 expiration_timestamp,
     sequence<string> transport_endpoints, u8 min_confirmations, Encryption? encryption,
     u32? quota, string? address);
 
@@ -1763,12 +1782,14 @@ interface MultisigWallet {
 
   [Throws=RgbLibError]
   ReceiveData blind_receive(
-    Online online, string? asset_id, Assignment assignment, u64 expiration_timestamp,
+    Online online, string? asset_id, Assignment assignment,
+    ReceiveAmountPolicy receive_amount_policy, u64 expiration_timestamp,
     sequence<string> transport_endpoints, u8 min_confirmations, Encryption? encryption);
 
   [Throws=RgbLibError]
   ReceiveData witness_receive(
-    Online online, string? asset_id, Assignment assignment, u64 expiration_timestamp,
+    Online online, string? asset_id, Assignment assignment,
+    ReceiveAmountPolicy receive_amount_policy, u64 expiration_timestamp,
     sequence<string> transport_endpoints, u8 min_confirmations, Encryption? encryption);
 
   [Throws=RgbLibError]

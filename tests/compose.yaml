@@ -1,34 +1,49 @@
 services:
   bitcoind:
-    image: registry.gitlab.com/hashbeam/docker/bitcoind:31.2
-    command: "-fallbackfee=0.0002 -blockfilterindex=1"
+    image: registry.gitlab.com/hashbeam/docker/bitcoind:32.1
+    command: "-fallbackfee=0.0002 -blockfilterindex=1 -rpcmaxconnections=1000"
     ports:
       - 18443:18443
   bitcoind_no_filters:
-    image: registry.gitlab.com/hashbeam/docker/bitcoind:31.2
+    image: registry.gitlab.com/hashbeam/docker/bitcoind:32.1
     profiles: ['tests']
-    command: "-fallbackfee=0.0002"
+    command: "-fallbackfee=0.0002 -rpcmaxconnections=1000"
     ports:
       - 18444:18443
   bitcoind_no_txindex:
-    image: registry.gitlab.com/hashbeam/docker/bitcoind:31.2
+    image: registry.gitlab.com/hashbeam/docker/bitcoind:32.1
     profiles: ['tests']
-    command: "-fallbackfee=0.0002 -txindex=0"
+    command: "-fallbackfee=0.0002 -txindex=0 -rpcmaxconnections=1000"
     ports:
       - 18445:18443
   electrs:
-    image: registry.gitlab.com/hashbeam/docker/electrs:0.11.0
+    image: registry.gitlab.com/hashbeam/docker/electrs:0.12.1
     ports:
       - 50001:50001
     depends_on:
       - bitcoind
   electrs-2:
-    image: registry.gitlab.com/hashbeam/docker/electrs:0.11.0
+    image: registry.gitlab.com/hashbeam/docker/electrs:0.12.1
     profiles: ['tests']
     ports:
       - 50002:50001
     depends_on:
       - bitcoind
+  # a node relaying blocks only: it follows the chain of the bitcoind service but never gets the
+  # unconfirmed TXs it relays
+  bitcoind_blocksonly:
+    image: registry.gitlab.com/hashbeam/docker/bitcoind:32.1
+    profiles: ['tests']
+    command: "-fallbackfee=0.0002 -blocksonly=1 -rpcmaxconnections=1000"
+  electrs-blocksonly:
+    image: registry.gitlab.com/hashbeam/docker/electrs:0.12.1
+    profiles: ['tests']
+    environment:
+      BTCHOST: bitcoind_blocksonly
+    ports:
+      - 50006:50001
+    depends_on:
+      - bitcoind_blocksonly
   electrs-blockstream:
     image: olivbau/blockstream-electrs@sha256:53f7ff95fafedfc94cc6d7239edacde41ca1190955879fcfacf805394b1169c3
     profiles: ['tests']
@@ -90,19 +105,19 @@ services:
     ports:
       - 3002:3000
   reject-lists:
-    image: nginx:1.31
+    image: nginx:1.31.1
     ports:
       - 8140:80
     volumes:
       - ./lists:/usr/share/nginx/html/lists:ro
   bitcoind_signet_custom:
-    image: registry.gitlab.com/hashbeam/docker/bitcoind:31.2
+    image: registry.gitlab.com/hashbeam/docker/bitcoind:32.1
     profiles: ['tests']
-    command: "-signet -signetchallenge=51 -fallbackfee=0.0002"
+    command: "-signet -signetchallenge=51 -fallbackfee=0.0002 -rpcmaxconnections=1000"
     environment:
       NETWORK: signet
   electrs_signet_custom:
-    image: registry.gitlab.com/hashbeam/docker/electrs:0.11.0
+    image: registry.gitlab.com/hashbeam/docker/electrs:0.12.1
     profiles: ['tests']
     environment:
       BTCHOST: bitcoind_signet_custom
@@ -115,7 +130,7 @@ services:
     depends_on:
       - bitcoind_signet_custom
   rgb-multisig-hub:
-    image: ghcr.io/rgb-tools/rgb-multisig-hub:0.1.2
+    image: ghcr.io/rgb-tools/rgb-multisig-hub:0.1.3
     ports:
       - 8141:3001
     volumes:
@@ -152,7 +167,7 @@ services:
       vss-postgres:
         condition: service_healthy
   anvil:
-    image: ghcr.io/foundry-rs/foundry:v1.9.0
+    image: ghcr.io/foundry-rs/foundry:v1.10.1
     command: >
       anvil
       --host 0.0.0.0

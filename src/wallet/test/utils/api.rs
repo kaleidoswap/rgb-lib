@@ -220,7 +220,7 @@ pub(crate) trait OfflineSigParty {
         bak_info
     }
 
-    #[cfg(feature = "electrum")]
+    #[cfg(feature = "_online")]
     fn db_batch_transfers(&self) -> Vec<DbBatchTransfer> {
         let txn = self.wlt().database().begin_transaction().unwrap();
         let batch_transfers = txn.iter_batch_transfers().unwrap();
@@ -790,6 +790,24 @@ pub(crate) trait OfflineSigParty {
             .unwrap()
     }
 
+    /// The UTXO the wallet lists for an output of the TX with the given ID, if any.
+    #[cfg(feature = "electrum")]
+    fn listed_utxo_of_tx(&mut self, txid: &str) -> Option<Utxo> {
+        self.list_unspents(false)
+            .into_iter()
+            .map(|u| u.utxo)
+            .find(|u| u.outpoint.txid == txid)
+    }
+
+    /// The UTXO the wallet lists for `outpoint`, if any.
+    #[cfg(feature = "electrum")]
+    fn listed_utxo(&mut self, outpoint: &Outpoint) -> Option<Utxo> {
+        self.list_unspents(false)
+            .into_iter()
+            .map(|u| u.utxo)
+            .find(|u| u.outpoint == *outpoint)
+    }
+
     /// print the provided message, then get colorings for each wallet unspent and print their
     /// status, type, amount and asset
     #[cfg(feature = "electrum")]
@@ -920,7 +938,7 @@ pub(crate) trait SigParty: OfflineSigParty<W: RgbWalletOpsOnline> {
             .collect()
     }
 
-    #[cfg(feature = "electrum")]
+    #[cfg(any(feature = "bitcoind", feature = "electrum"))]
     fn list_transactions_with_sync(&mut self) -> Vec<Transaction> {
         let online = self.party_online();
         self.wlt_mut()
@@ -962,6 +980,21 @@ pub(crate) trait SigParty: OfflineSigParty<W: RgbWalletOpsOnline> {
     fn sync_result(&mut self, options: SyncOptions) -> Result<(), Error> {
         let online = self.party_online();
         self.wlt_mut().sync(online, options)
+    }
+
+    /// Syncs both keychains with `strategy`.
+    #[cfg(feature = "electrum")]
+    fn sync_keychains(&mut self, strategy: SyncStrategy) {
+        self.sync(SyncOptions {
+            keychain: SyncKeychain::Colored,
+            strategy,
+        });
+        self.sync(SyncOptions {
+            keychain: SyncKeychain::Vanilla {
+                lookback: INDEXER_SYNC_LOOKBACK as u32,
+            },
+            strategy,
+        });
     }
 
     #[cfg(feature = "electrum")]
@@ -1583,6 +1616,7 @@ impl SinglesigParty {
                 Some(self.online),
                 asset_id,
                 Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
                 expiration.unwrap_or_else(default_rcv_expiration),
                 TRANSPORT_ENDPOINTS.clone(),
                 MIN_CONFIRMATIONS,
@@ -1597,6 +1631,7 @@ impl SinglesigParty {
             Some(self.online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -1616,6 +1651,7 @@ impl SinglesigParty {
                 Some(self.online),
                 None,
                 Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
                 expiration.unwrap_or_else(default_rcv_expiration),
                 transport_endpoints,
                 MIN_CONFIRMATIONS,
@@ -1638,6 +1674,7 @@ impl SinglesigParty {
                 Some(self.online),
                 None,
                 Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
                 default_rcv_expiration(),
                 vec![],
                 MIN_CONFIRMATIONS,
@@ -1659,6 +1696,7 @@ impl SinglesigParty {
             Some(self.online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             transport_endpoints,
             MIN_CONFIRMATIONS,

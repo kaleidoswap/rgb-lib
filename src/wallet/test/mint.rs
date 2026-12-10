@@ -34,6 +34,38 @@ fn lock_mint(
     bridge_funds_in(&bridge_contract.address, AMOUNT, &mint_lock_id(res));
 }
 
+// the types of the transitions of the send the party would make of the BFA asset, as inspected
+// both with its wallet and without one, which check them against the schema rules
+#[cfg(feature = "electrum")]
+fn inspect_send_schema_rules(
+    party: &mut SinglesigParty,
+    asset_id: &str,
+    recipient_map: &HashMap<String, Vec<Recipient>>,
+) -> Vec<TypeOfTransition> {
+    let res = party
+        .wallet
+        .send_begin(
+            party.online,
+            recipient_map.clone(),
+            false,
+            FEE_RATE,
+            MIN_CONFIRMATIONS,
+            default_send_expiration(),
+            Some(PROXY_ENDPOINT.clone()),
+            true,
+            None,
+        )
+        .unwrap();
+    inspect_schema_rules(
+        party,
+        &res.psbt,
+        &res.details.fascia_path,
+        res.details.entropy,
+        asset_id,
+        AssetSchema::Bfa,
+    )
+}
+
 #[cfg(feature = "electrum")]
 #[test]
 #[parallel]
@@ -116,6 +148,17 @@ fn success() {
     assert_eq!(mint_transitions.len(), 1);
     assert_eq!(mint_transitions[0].opid, res.details.opid);
     let mint_metadata = mint_transitions[0].metadata.clone();
+    // the mint follows the schema rules, which the inspection without a wallet checks as well,
+    // given the schema: its script reads the amount it mints and pushes the claim of its lock
+    let transition_types = inspect_schema_rules(
+        &party,
+        &res.psbt,
+        &res.details.fascia_path,
+        res.details.entropy,
+        &asset.asset_id,
+        AssetSchema::Bfa,
+    );
+    assert_eq!(transition_types, vec![TypeOfTransition::Mint]);
     let bak_info_after = party.db_backup_info();
     assert!(bak_info_after.last_operation_timestamp > bak_info_before.last_operation_timestamp);
     party.show_unspent_colorings("after mint");
@@ -259,6 +302,9 @@ fn success() {
             encryption: Encryption::Optional,
         }],
     )]);
+    // the transfer of the minted asset follows the schema rules
+    let transition_types = inspect_send_schema_rules(&mut party, &asset.asset_id, &recipient_map);
+    assert_eq!(transition_types, vec![TypeOfTransition::Transfer]);
     let txid = party.send_retry(&recipient_map);
     assert!(!txid.is_empty());
     party.show_unspent_colorings("after send");
@@ -1616,12 +1662,13 @@ fn received_mint_amount() {
 
     let mut party = get_funded_party!();
     let mut rcv_party = get_funded_party!();
-    let asset = party.issue_asset_bfa(3, bridge_contract.address.clone(), None);
+    let asset = party.issue_asset_bfa(4, bridge_contract.address.clone(), None);
 
     // invoices requesting an amount
     let mint_to_invoice = |party: &mut SinglesigParty,
                            rcv_party: &mut SinglesigParty,
                            requested: u64,
+                           receive_amount_policy: ReceiveAmountPolicy,
                            minted: u64| {
         let receive_data = rcv_party
             .wallet
@@ -1629,6 +1676,7 @@ fn received_mint_amount() {
                 Some(rcv_party.online),
                 None,
                 Assignment::Fungible(requested),
+                receive_amount_policy,
                 default_rcv_expiration(),
                 TRANSPORT_ENDPOINTS.clone(),
                 MIN_CONFIRMATIONS,
@@ -1650,24 +1698,37 @@ fn received_mint_amount() {
         receive_data
     };
 
-    // a mint of another amount than the requested one is refused before the lock is made
-    let receive_data = mint_to_invoice(&mut party, &mut rcv_party, AMOUNT, AMOUNT + 1);
-    assert!(
-        rcv_party.check_test_transfer_status_recipient(
+    // a mint of another amount than the requested one is refused before the lock is made, even
+    // when the receive amount policy would accept more
+    for receive_amount_policy in [ReceiveAmountPolicy::Whatever, ReceiveAmountPolicy::AtLeast] {
+        let receive_data = mint_to_invoice(
+            &mut party,
+            &mut rcv_party,
+            AMOUNT,
+            receive_amount_policy,
+            AMOUNT + 1,
+        );
+        assert!(rcv_party.check_test_transfer_status_recipient(
             &receive_data.recipient_id,
             TransferStatus::Failed
-        )
-    );
-    assert!(
-        rcv_party
-            .wallet
-            .get_received_mint(receive_data.recipient_id.clone())
-            .unwrap()
-            .is_empty()
-    );
+        ));
+        assert!(
+            rcv_party
+                .wallet
+                .get_received_mint(receive_data.recipient_id.clone())
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     // a mint of the requested amount is checked and waits for its lock
-    let receive_data = mint_to_invoice(&mut party, &mut rcv_party, AMOUNT, AMOUNT);
+    let receive_data = mint_to_invoice(
+        &mut party,
+        &mut rcv_party,
+        AMOUNT,
+        ReceiveAmountPolicy::Whatever,
+        AMOUNT,
+    );
     assert!(rcv_party.check_test_transfer_status_recipient(
         &receive_data.recipient_id,
         TransferStatus::WaitingCounterparty
@@ -1702,6 +1763,7 @@ fn reused_invoice() {
             Some(rcv_party.online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -1885,6 +1947,7 @@ fn mint_checked_by_fail_all() {
             Some(rcv_party.online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             expiration as u64,
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -2396,6 +2459,14 @@ fn send_mint_right() {
             ),
         ],
     )]);
+    // the propagation of the mint rights follows the schema rules
+    let transition_types = inspect_send_schema_rules(&mut party, &asset.asset_id, &recipient_map);
+    assert!(!transition_types.is_empty());
+    assert!(
+        transition_types
+            .iter()
+            .all(|t| *t == TypeOfTransition::Propagate)
+    );
     // no blocks until the transfers have been checked in status WaitingConfirmations
     let guard = stop_mining();
     let txid = party.send_retry(&recipient_map);
@@ -3081,6 +3152,7 @@ fn receive_mint_right_on_utxo_with_one() {
             Some(rcv_party.online),
             Some(asset_id.to_string()),
             Assignment::MintRight,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,

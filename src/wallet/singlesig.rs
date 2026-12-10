@@ -238,15 +238,33 @@ impl RgbWalletOpsOnline for Wallet {}
 impl Wallet {
     /// Create a new RGB singlesig wallet based on the provided [`WalletData`] and
     /// [`SinglesigKeys`].
+    ///
+    /// Returns [`Error::WalletAlreadyOpen`] if another instance owns the directory.
+    /// Returns [`Error::WalletRestoreIncomplete`] if an interrupted restore needs to be retried.
     pub fn new(wallet_data: WalletData, keys: SinglesigKeys) -> Result<Self, Error> {
+        let descriptors = keys.build_descriptors(&wallet_data.bitcoin_network)?;
+        if wallet_data.max_allocations_per_utxo == 0 {
+            return Err(Error::NoMaxAllocationsPerUtxo);
+        }
+        let (wallet_dir, directory_lock) =
+            lock_wallet_dir(&wallet_data.data_dir, &keys.master_fingerprint, true)?;
+        Self::new_locked(wallet_data, keys, wallet_dir, directory_lock, descriptors)
+    }
+
+    fn new_locked(
+        wallet_data: WalletData,
+        keys: SinglesigKeys,
+        wallet_dir: PathBuf,
+        directory_lock: fs::File,
+        descriptors: (WalletDescriptors, bool),
+    ) -> Result<Self, Error> {
         let wdata = wallet_data.clone();
 
         // wallet keys
-        let (descs, watch_only) = keys.build_descriptors(&wdata.bitcoin_network)?;
+        let (descs, watch_only) = descriptors;
 
         // wallet directory and file logging setup
-        let (wallet_dir, logger, _logger_guard) =
-            setup_new_wallet(&wallet_data, &keys.master_fingerprint)?;
+        let (logger, _logger_guard) = setup_new_wallet(&wallet_data, &wallet_dir)?;
 
         // reject settings the wallet wasn't created with before any of them reaches the database
         WalletManifest::check_settings_unchanged(&wallet_dir, &wallet_data, &keys)?;
@@ -333,6 +351,7 @@ impl Wallet {
                 online_data: None,
                 #[cfg(feature = "vss")]
                 vss_client: None,
+                _directory_lock: directory_lock,
             },
             keys,
             signers,
@@ -348,16 +367,18 @@ impl Wallet {
     ///
     /// Wallets created before manifest support, or never opened with [`Wallet::new`] since, have
     /// no manifest and cannot be loaded; call [`Wallet::new`] once to write one.
+    ///
+    /// The directory is locked before checking the manifest. If the directory exists, this may
+    /// create a persistent `wallet.lock` file even when loading fails.
+    ///
+    /// Returns [`Error::WalletAlreadyOpen`] if another instance owns the directory.
+    /// Returns [`Error::WalletRestoreIncomplete`] if an interrupted restore needs to be retried.
     pub fn load(
         data_dir: &str,
         master_fingerprint: &str,
         mnemonic: Option<String>,
     ) -> Result<Self, Error> {
-        let data_dir_path = Path::new(data_dir);
-        if !data_dir_path.exists() {
-            return Err(Error::InexistentDataDir);
-        }
-        let wallet_dir = fs::canonicalize(data_dir_path)?.join(master_fingerprint);
+        let (wallet_dir, directory_lock) = lock_wallet_dir(data_dir, master_fingerprint, false)?;
         let manifest = WalletManifest::read(&wallet_dir)?;
         // a manifest reached via a renamed wallet directory would make `new` set up a second,
         // unrelated wallet at the fingerprint the manifest names
@@ -365,7 +386,8 @@ impl Wallet {
             return Err(Error::FingerprintMismatch);
         }
         let (wallet_data, keys) = manifest.into_parts(data_dir.to_string(), mnemonic);
-        Self::new(wallet_data, keys)
+        let descriptors = keys.build_descriptors(&wallet_data.bitcoin_network)?;
+        Self::new_locked(wallet_data, keys, wallet_dir, directory_lock, descriptors)
     }
 
     /// Return the bitcoin keys of the wallet.
@@ -801,10 +823,12 @@ impl Wallet {
     /// Blind an UTXO to receive RGB assets and return the resulting [`ReceiveData`].
     ///
     /// An optional asset ID can be specified, which will be embedded in the invoice, resulting in
-    /// the refusal of the transfer is the asset doesn't match.
+    /// the refusal of the transfer if the asset doesn't match.
     ///
-    /// An optional amount can be specified, which will be embedded in the invoice. It will not be
-    /// checked when accepting the transfer.
+    /// An optional amount can be specified, which will be embedded in the invoice. The received
+    /// amount is checked according to the `receive_amount_policy` (see [`ReceiveAmountPolicy`]).
+    /// Received assignments of a type other than the requested one are refused (unless
+    /// [`Assignment::Any`] is requested).
     ///
     /// A UTXO holds at most one mint right of an asset: an invoice requesting one
     /// ([`Assignment::MintRight`]) blinds a UTXO that doesn't hold one and isn't due to receive
@@ -819,8 +843,9 @@ impl Wallet {
     /// ID is reserved on their proxies, and can be `None` for the out-of-band exchange.
     ///
     /// Each endpoint in the provided `transport_endpoints` list will be used as RGB data exchange
-    /// medium. The list can contain a maximum of 3 endpoints; strings specifying invalid endpoints
-    /// and duplicate ones will cause an error to be raised. A valid endpoint string encodes an
+    /// medium. The list can contain at most 1 endpoint, as each proxy enforces the invoice `quota`
+    /// on its own; strings specifying invalid endpoints will cause an error to be raised. A valid
+    /// endpoint string encodes an
     /// [`RgbTransport`](https://docs.rs/rgb-invoicing/latest/rgbinvoice/enum.RgbTransport.html).
     /// At the moment the only supported variant is JsonRpc (e.g. `rpc://127.0.0.1` or
     /// `rpcs://example.com`).
@@ -857,6 +882,7 @@ impl Wallet {
         online: Option<Online>,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
@@ -875,6 +901,7 @@ impl Wallet {
             online,
             asset_id,
             assignment,
+            receive_amount_policy,
             expiration_timestamp as i64,
             transport_endpoints,
             RecipientType::Blind,
@@ -901,10 +928,12 @@ impl Wallet {
     /// Create an address to receive RGB assets and return the resulting [`ReceiveData`].
     ///
     /// An optional asset ID can be specified, which will be embedded in the invoice, resulting in
-    /// the refusal of the transfer is the asset doesn't match.
+    /// the refusal of the transfer if the asset doesn't match.
     ///
-    /// An optional amount can be specified, which will be embedded in the invoice. It will not be
-    /// checked when accepting the transfer.
+    /// An optional amount can be specified, which will be embedded in the invoice. The received
+    /// amount is checked according to the `receive_amount_policy` (see [`ReceiveAmountPolicy`]).
+    /// Received assignments of a type other than the requested one are refused (unless
+    /// [`Assignment::Any`] is requested).
     ///
     /// An expiration UTC timestamp must be specified, which will set the expiration of the
     /// invoice and the transfer. An expiration more than [`MAX_EXPIRATION_SECS`] in the future is
@@ -914,8 +943,9 @@ impl Wallet {
     /// ID is reserved on their proxies, and can be `None` for the out-of-band exchange.
     ///
     /// Each endpoint in the provided `transport_endpoints` list will be used as RGB data exchange
-    /// medium. The list can contain a maximum of 3 endpoints; strings specifying invalid endpoints
-    /// and duplicate ones will cause an error to be raised. A valid endpoint string encodes an
+    /// medium. The list can contain at most 1 endpoint, as each proxy enforces the invoice `quota`
+    /// on its own; strings specifying invalid endpoints will cause an error to be raised. A valid
+    /// endpoint string encodes an
     /// [`RgbTransport`](https://docs.rs/rgb-invoicing/latest/rgbinvoice/enum.RgbTransport.html).
     /// At the moment the only supported variant is JsonRpc (e.g. `rpc://127.0.0.1` or
     /// `rpcs://example.com`).
@@ -971,6 +1001,7 @@ impl Wallet {
         online: Option<Online>,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
@@ -990,6 +1021,7 @@ impl Wallet {
             online,
             asset_id,
             assignment,
+            receive_amount_policy,
             expiration_timestamp as i64,
             transport_endpoints,
             RecipientType::Witness,
@@ -1323,10 +1355,10 @@ impl Wallet {
     /// [`send_end`](Wallet::send_end)) as soon as it's ready, without the need for recipients to
     /// ACK the transfer.
     /// If `donation` is false, all recipients will need to ACK the transfer before the transaction
-    /// is broadcast. A batch mixing proxy and out-of-band recipients therefore waits for the
-    /// out-of-band ACKs, which are exchanged manually and recorded via
-    /// [`provide_out_of_band_ack`](Wallet::provide_out_of_band_ack), so it can take much longer
-    /// than one with proxy recipients only.
+    /// is broadcast. Such a transfer cannot mix proxy and out-of-band recipients, as the sender
+    /// proxy would release the signed transaction to the proxy recipients without waiting for the
+    /// out-of-band ACKs: an [`Error::InvalidTransportEndpoints`] is returned if it does. This is a
+    /// temporary limitation, which a future release is expected to lift.
     ///
     /// The `min_confirmations` number determines the minimum number of confirmations needed for
     /// the transaction anchoring the transfer for it to be considered final and move (while
@@ -1419,6 +1451,11 @@ impl Wallet {
     ///
     /// This doesn't require the wallet to have private keys.
     ///
+    /// If a consignment cannot be posted, the error telling why is returned and the sender proxy
+    /// is asked to revoke the signed transaction. Once that's done the send can no longer
+    /// complete and a new one is needed: any later attempt to end the same send returns
+    /// [`Error::SendCancelled`].
+    ///
     /// Returns a [`OperationResult`].
     pub fn send_end(
         &mut self,
@@ -1482,12 +1519,19 @@ impl Wallet {
     /// [`TransferStatus::WaitingCounterparty`] batch transfer, identified by its `recipient_id`,
     /// after the ACK has been received out-of-band.
     ///
+    /// Incoming transfers and historical sends with the same recipient ID are ignored. If
+    /// several pending outgoing out-of-band sends match, returns
+    /// [`Error::CannotProvideOutOfBandAck`] without recording an ACK, since the recipient ID
+    /// alone cannot identify the intended send. This happens e.g. when a batch still waiting for
+    /// other recipients' ACKs and a later send both go to this recipient. Fail one of the sends
+    /// with [`fail_transfers`](Wallet::fail_transfers), or wait for it to complete, then call this
+    /// again.
+    ///
     /// This is the out-of-band counterpart of the proxy ACK flow driven by [`refresh`](Wallet::refresh).
-    /// The batch is broadcast only once *every* recipient has ACKed (via this call for the
-    /// out-of-band ones and via `refresh` for the proxy ones), so a batch may freely mix out-of-band
-    /// and proxy recipients, bearing in mind that such a batch waits for the manual ACKs and can
-    /// take much longer than one with proxy recipients only. Recipients using the JSON-RPC proxy
-    /// are rejected here, keeping the `refresh` flow authoritative for them.
+    /// The batch is broadcast only once *every* recipient has ACKed via this call. A batch waiting
+    /// for ACKs cannot (temporarily, see [`send_begin`](Wallet::send_begin)) mix out-of-band and
+    /// proxy recipients. Recipients using the JSON-RPC proxy are rejected here, keeping the
+    /// `refresh` flow authoritative for them.
     ///
     /// Returns the broadcast [`OperationResult`] (transfer moved to
     /// [`TransferStatus::WaitingConfirmations`]) when this ACK completed the batch, or `None` when

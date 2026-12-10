@@ -50,72 +50,127 @@ impl Drop for MinerStopGuard {
     }
 }
 
-pub(crate) fn bitcoin_cli() -> Vec<String> {
-    let compose_file = ["tests", "compose.yaml"].join(MAIN_SEPARATOR_STR);
-    vec![
-        s!("-f"),
-        compose_file,
-        s!("exec"),
-        s!("-T"),
-        s!("-u"),
-        s!("blits"),
-        s!("bitcoind"),
-        s!("bitcoin-cli"),
-        s!("-regtest"),
-    ]
+/// A regtest node of the test environment.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Node {
+    /// The main node, the one the electrum servers index.
+    Bitcoind,
+    /// The node esplora indexes.
+    Esplora,
+    /// The node without a block filter index. It is on its own isolated chain that no other test
+    /// observes, so no miner coordination nor indexer wait is needed (bitcoind RPC reflects new
+    /// blocks synchronously).
+    #[cfg(feature = "bitcoind")]
+    NoFilters,
 }
 
-fn esplora_bitcoin_cli() -> Vec<String> {
-    let compose_file = ["tests", "compose.yaml"].join(MAIN_SEPARATOR_STR);
-    vec![
-        s!("-f"),
-        compose_file,
-        s!("exec"),
-        s!("-T"),
-        s!("esplora"),
-        s!("cli"),
-    ]
+impl Node {
+    fn mining_for(esplora: bool) -> Self {
+        if esplora {
+            Self::Esplora
+        } else {
+            Self::Bitcoind
+        }
+    }
+
+    // the docker compose arguments calling bitcoin-cli on the node
+    fn bitcoin_cli(self) -> Vec<String> {
+        let compose_file = ["tests", "compose.yaml"].join(MAIN_SEPARATOR_STR);
+        let service_cli: &[&str] = match self {
+            Self::Bitcoind => &["-u", "blits", "bitcoind", "bitcoin-cli", "-regtest"],
+            Self::Esplora => &["esplora", "cli"],
+            #[cfg(feature = "bitcoind")]
+            Self::NoFilters => &[
+                "-u",
+                "blits",
+                "bitcoind_no_filters",
+                "bitcoin-cli",
+                "-regtest",
+            ],
+        };
+        ["-f", &compose_file, "exec", "-T"]
+            .iter()
+            .chain(service_cli)
+            .map(|arg| arg.to_string())
+            .collect()
+    }
 }
 
-// run a bitcoin-cli command on the node without a block filter index. The node is on its own
-// isolated chain that no other test observes, so no miner coordination nor indexer wait is needed
-// (bitcoind RPC reflects new blocks synchronously).
+/// Runs `bitcoin-cli` with `args` on `node`, retrying while the node's RPC work queue is full, and
+/// returns its trimmed output.
+pub(crate) fn node_cli(node: Node, args: &[&str]) -> String {
+    let bitcoin_cli = node.bitcoin_cli();
+    let mut stdout = String::new();
+    let cmd = || {
+        let output = Command::new("docker")
+            .stdin(Stdio::null())
+            .arg("compose")
+            .args(&bitcoin_cli)
+            .args(args)
+            .output()
+            .expect("failed to call bitcoin-cli");
+        if output.status.success() {
+            stdout = String::from_utf8(output.stdout).unwrap().trim().to_string();
+            true
+        } else if str::from_utf8(&output.stderr)
+            .unwrap()
+            .contains(QUEUE_DEPTH_EXCEEDED)
+        {
+            false
+        } else {
+            panic!("bitcoin-cli {args:?} failed on {node:?}: {output:?}");
+        }
+    };
+    if !wait_for_function(cmd, 120, 500) {
+        panic!("could not call bitcoin-cli {args:?} on {node:?} ({QUEUE_DEPTH_EXCEEDED})");
+    }
+    stdout
+}
+
+/// Runs `bitcoin-cli` with `args` on the `miner` wallet of `node`, see [`node_cli`].
+pub(crate) fn node_miner_cli(node: Node, args: &[&str]) -> String {
+    node_cli(node, &[&["-rpcwallet=miner"], args].concat())
+}
+
+/// Runs `bitcoin-cli` with `args` on the `miner` wallet of the main node,
+/// see [`node_cli`].
+#[cfg(feature = "_online")]
+pub(crate) fn miner_cli(args: &[&str]) -> String {
+    node_miner_cli(Node::Bitcoind, args)
+}
+
+/// The fee (in sats) of a TX sent by the `miner` wallet of `node`.
 #[cfg(feature = "bitcoind")]
-fn no_filters_node_cmd(args: &[&str]) -> String {
-    let compose_file = ["tests", "compose.yaml"].join(MAIN_SEPARATOR_STR);
-    let output = Command::new("docker")
-        .stdin(Stdio::null())
-        .arg("compose")
-        .args([
-            "-f",
-            &compose_file,
-            "exec",
-            "-T",
-            "-u",
-            "blits",
-            "bitcoind_no_filters",
-            "bitcoin-cli",
-            "-regtest",
-            "-rpcwallet=miner",
-        ])
-        .args(args)
-        .output()
-        .expect("failed to call the no-filters node");
-    assert!(
-        output.status.success(),
-        "no-filters node command {args:?} failed: {output:?}"
-    );
-    str::from_utf8(&output.stdout).unwrap().trim().to_string()
+fn node_miner_tx_fee(node: Node, txid: &str) -> u64 {
+    let tx: Value = serde_json::from_str(&node_miner_cli(node, &["gettransaction", txid])).unwrap();
+    // the wallet reports the fee it paid as a negative amount
+    BdkAmount::from_btc(tx["fee"].as_f64().unwrap().abs())
+        .unwrap()
+        .to_sat()
 }
 
+/// The fee (in sats) of a TX sent by the `miner` wallet of the main node.
 #[cfg(feature = "bitcoind")]
-pub(crate) fn fund_wallet_no_filters(address: &str) {
-    no_filters_node_cmd(&["sendtoaddress", address, "1"]);
+pub(crate) fn miner_tx_fee(txid: &str) -> u64 {
+    node_miner_tx_fee(Node::Bitcoind, txid)
+}
+
+/// The fee (in sats) of a TX sent by the `miner` wallet of the node without a block filter index.
+#[cfg(feature = "bitcoind")]
+pub(crate) fn miner_tx_fee_no_filters(txid: &str) -> u64 {
+    node_miner_tx_fee(Node::NoFilters, txid)
+}
+
+/// Sends 1 BTC from the `miner` wallet of the node without a block filter index to `address`,
+/// returning the txid.
+#[cfg(feature = "bitcoind")]
+pub(crate) fn fund_wallet_no_filters(address: &str) -> String {
+    node_miner_cli(Node::NoFilters, &["sendtoaddress", address, "1"])
 }
 
 #[cfg(feature = "bitcoind")]
 pub(crate) fn mine_no_filters(blocks: u32) {
-    no_filters_node_cmd(&["-generate", &blocks.to_string()]);
+    node_miner_cli(Node::NoFilters, &["-generate", &blocks.to_string()]);
 }
 
 impl Miner {
@@ -159,38 +214,10 @@ impl Miner {
             get_current_time()
         );
         let t_0 = OffsetDateTime::now_utc();
-        let bitcoin_cli = if esplora {
-            esplora_bitcoin_cli()
-        } else {
-            bitcoin_cli()
-        };
-        let cmd = || {
-            let output = Command::new("docker")
-                .stdin(Stdio::null())
-                .arg("compose")
-                .args(&bitcoin_cli)
-                .arg("-rpcwallet=miner")
-                .arg("-generate")
-                .arg(blocks.to_string())
-                .output()
-                .expect("failed to mine");
-            if output.status.success() {
-                true
-            } else if !output.status.success()
-                && str::from_utf8(&output.stderr)
-                    .unwrap()
-                    .contains(QUEUE_DEPTH_EXCEEDED)
-            {
-                false
-            } else {
-                println!("stdout: {:?}", output.stdout);
-                println!("stderr: {:?}", output.stderr);
-                panic!("unexpected error");
-            }
-        };
-        if !wait_for_function(cmd, 120, 500) {
-            panic!("could not mine ({QUEUE_DEPTH_EXCEEDED})");
-        }
+        node_miner_cli(
+            Node::mining_for(esplora),
+            &["-generate", &blocks.to_string()],
+        );
         wait_indexers_sync();
         println!(
             "mined on {} in {} s",
@@ -274,8 +301,15 @@ pub(crate) fn mine(esplora: bool) {
 
 #[cfg(feature = "electrum")]
 pub fn get_tx_height(txid: &str) -> Option<u64> {
+    get_tx_confirmations(ELECTRUM_URL, txid)
+}
+
+/// The confirmations of the TX according to the electrum indexer at `indexer_url`, `None` if it
+/// does not know the TX.
+#[cfg(feature = "electrum")]
+pub(crate) fn get_tx_confirmations(indexer_url: &str, txid: &str) -> Option<u64> {
     let indexer_config = IndexerConfig::Electrum {
-        url: ELECTRUM_URL.to_string(),
+        url: indexer_url.to_string(),
     };
     let indexer = build_indexer(&indexer_config).expect("cannot get indexer");
     indexer.get_tx_confirmations(txid).unwrap()
@@ -372,78 +406,22 @@ pub(crate) fn stop_mining_when_alone() -> MinerStopGuard {
 }
 
 pub(crate) fn estimate_smart_fee(esplora: bool) -> bool {
-    let bitcoin_cli = if esplora {
-        esplora_bitcoin_cli()
-    } else {
-        bitcoin_cli()
-    };
-    let mut json_output: Option<Value> = None;
-    let cmd = || {
-        let output = Command::new("docker")
-            .stdin(Stdio::null())
-            .arg("compose")
-            .args(&bitcoin_cli)
-            .arg("estimatesmartfee")
-            .arg("1")
-            .output()
-            .expect("failed to estimate fee");
-        if output.status.success() {
-            let output_str = String::from_utf8(output.stdout).unwrap();
-            json_output = serde_json::from_str(&output_str).unwrap();
-            true
-        } else if !output.status.success()
-            && str::from_utf8(&output.stderr)
-                .unwrap()
-                .contains(QUEUE_DEPTH_EXCEEDED)
-        {
-            false
-        } else {
-            println!("stdout: {:?}", output.stdout);
-            println!("stderr: {:?}", output.stderr);
-            panic!("unexpected error");
-        }
-    };
-    if !wait_for_function(cmd, 120, 500) {
-        panic!("could not request fee estimation ({QUEUE_DEPTH_EXCEEDED})");
-    }
-    json_output.unwrap().get("errors").is_none()
+    let output = node_cli(Node::mining_for(esplora), &["estimatesmartfee", "1"]);
+    let json_output: Value = serde_json::from_str(&output).unwrap();
+    json_output.get("errors").is_none()
 }
 
 pub(crate) fn wait_indexers_sync() {
     let t_0 = OffsetDateTime::now_utc();
-    let mut max_blockcount = 0;
-    for bitcoin_cli in [bitcoin_cli(), esplora_bitcoin_cli()] {
-        let output = loop {
-            if (OffsetDateTime::now_utc() - t_0).as_seconds_f32() > 120.0 {
-                panic!("could not get blockcount ({QUEUE_DEPTH_EXCEEDED})");
-            }
-            let output = Command::new("docker")
-                .stdin(Stdio::null())
-                .arg("compose")
-                .args(&bitcoin_cli)
-                .arg("getblockcount")
-                .output()
-                .expect("failed to call getblockcount");
-            if !output.status.success()
-                && str::from_utf8(&output.stderr)
-                    .unwrap()
-                    .contains(QUEUE_DEPTH_EXCEEDED)
-            {
-                println!("work queue depth exceeded");
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                continue;
-            }
-            assert!(output.status.success());
-            break output;
-        };
-        let blockcount_str =
-            std::str::from_utf8(&output.stdout).expect("could not parse blockcount output");
-        let blockcount = blockcount_str
-            .trim()
-            .parse::<u32>()
-            .expect("could not parse blockcount");
-        max_blockcount = std::cmp::max(blockcount, max_blockcount);
-    }
+    let max_blockcount = [Node::Bitcoind, Node::Esplora]
+        .into_iter()
+        .map(|node| {
+            node_cli(node, &["getblockcount"])
+                .parse::<u32>()
+                .expect("could not parse blockcount")
+        })
+        .max()
+        .unwrap();
     // bitcoind is queried directly, so there is no indexer to wait for
     #[cfg(not(any(feature = "electrum", feature = "esplora")))]
     let _ = (t_0, max_blockcount);
@@ -460,6 +438,10 @@ pub(crate) fn wait_indexers_sync() {
             #[cfg(feature = "electrum")]
             IndexerConfig::Electrum {
                 url: ELECTRUM_2_URL.to_string(),
+            },
+            #[cfg(feature = "electrum")]
+            IndexerConfig::Electrum {
+                url: ELECTRUM_BLOCKSONLY_URL.to_string(),
             },
             #[cfg(feature = "electrum")]
             IndexerConfig::Electrum {
@@ -486,4 +468,43 @@ pub(crate) fn wait_indexers_sync() {
             panic!("indexers not syncing with bitcoind");
         }
     }
+}
+
+/// A confirmed coin of the miner wallet worth `sats`: (txid, vout).
+#[cfg(feature = "electrum")]
+pub(crate) fn miner_coin(sats: u64) -> (String, u64) {
+    let address = miner_cli(&["getnewaddress"]);
+    let txid = send_sats_to_address(address.clone(), Some(sats));
+    mine(false);
+    let tx: Value = serde_json::from_str(&miner_cli(&["gettransaction", &txid])).unwrap();
+    let vout = tx["details"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["category"] == "receive" && d["address"] == address.as_str())
+        .expect("the coin output")["vout"]
+        .as_u64()
+        .unwrap();
+    (txid, vout)
+}
+
+/// Broadcasts a miner tx that spends `coin` to `outputs` (address, BTC) in order, signalling RBF.
+#[cfg(feature = "electrum")]
+pub(crate) fn miner_send(coin: &(String, u64), outputs: &[(&str, &str)]) -> String {
+    let inputs = format!(
+        r#"[{{"txid":"{}","vout":{},"sequence":4294967293}}]"#,
+        coin.0, coin.1
+    );
+    let outputs: Vec<String> = outputs
+        .iter()
+        .map(|(address, btc)| format!(r#"{{"{address}":{btc}}}"#))
+        .collect();
+    let raw = miner_cli(&[
+        "createrawtransaction",
+        &inputs,
+        &format!("[{}]", outputs.join(",")),
+    ]);
+    let signed: Value =
+        serde_json::from_str(&miner_cli(&["signrawtransactionwithwallet", &raw])).unwrap();
+    miner_cli(&["sendrawtransaction", signed["hex"].as_str().unwrap()])
 }

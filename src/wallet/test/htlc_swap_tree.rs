@@ -1143,6 +1143,7 @@ fn pinned_accept_then_claim_settles_through_the_operation() {
             Some(claimer.online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             vec![],
             MIN_CONFIRMATIONS,

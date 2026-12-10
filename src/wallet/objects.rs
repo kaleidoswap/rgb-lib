@@ -1168,7 +1168,7 @@ pub struct Recipient {
     pub witness_data: Option<WitnessData>,
     /// RGB assignment
     pub assignment: Assignment,
-    /// Transport endpoints
+    /// Transport endpoints (at most 1, as each proxy enforces the invoice quota on its own)
     pub transport_endpoints: Vec<String>,
     /// Recipient's Ed25519 public key (hex-encoded), taken from the invoice `pk` field.
     ///
@@ -1332,6 +1332,12 @@ pub struct Transfer {
     pub status: TransferStatus,
     /// Requested RGB assignment
     pub requested_assignment: Option<Assignment>,
+    /// Receive amount policy set when creating the receive, not part of the invoice (a mint is
+    /// always checked as [`ReceiveAmountPolicy::Exact`], a donation isn't checked):
+    /// set for receives ([`TransferKind::ReceiveBlind`], [`TransferKind::ReceiveWitness`]), `None`
+    /// for the others and for receives made by an rgb-lib version without the policy, which are
+    /// checked as [`ReceiveAmountPolicy::Whatever`]
+    pub receive_amount_policy: Option<ReceiveAmountPolicy>,
     /// RGB assignmnents
     pub assignments: Vec<Assignment>,
     /// Type of the transfer
@@ -1376,6 +1382,7 @@ impl DbTransfer {
             updated_at: td.updated_at,
             status: td.status,
             requested_assignment: self.requested_assignment.clone(),
+            receive_amount_policy: self.receive_amount_policy,
             assignments: td.assignments,
             kind: td.kind,
             txid: td.txid,
@@ -1442,6 +1449,8 @@ pub struct ReceiveDataInternal {
     pub(crate) asset_id: Option<String>,
     /// Resolved assignment requested for this receive
     pub(crate) detected_assignment: Assignment,
+    /// Policy to apply to the received amount
+    pub(crate) receive_amount_policy: ReceiveAmountPolicy,
     /// The RGB invoice
     pub(crate) invoice_string: String,
     /// Recipient ID (blind or witness) encoded in the invoice
@@ -1480,7 +1489,7 @@ pub struct ReceiveDataInternal {
     pub(crate) address: Option<String>,
     /// For a witness receive reusing an address, the earlier witness receives on it that don't
     /// share its data directory yet, to be marked as sharing it when this receive is stored
-    #[cfg_attr(not(feature = "_online"), allow(dead_code))]
+    #[cfg(feature = "_online")]
     pub(crate) earlier_receives_to_share: Vec<DbTransfer>,
 }
 
