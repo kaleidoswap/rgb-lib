@@ -1275,6 +1275,44 @@ pub trait WalletCore {
         Ok(())
     }
 
+    /// Insert into the BDK wallet the outputs spent by `tx` that it doesn't know, fetching their
+    /// TXs from the indexer, before `tx` is applied as unconfirmed.
+    ///
+    /// BDK verifies the signatures of the wallet's inputs of an unconfirmed TX before accepting
+    /// it, and silently drops the TX if it can't: a taproot signature commits to the outputs
+    /// spent by all the inputs, so a TX with foreign inputs (e.g. an on-chain swap) can only be
+    /// verified once the wallet knows the foreign outputs too. A TX spending only outputs of
+    /// this wallet needs no indexer request.
+    #[cfg(feature = "_online")]
+    fn insert_foreign_prev_txouts(&mut self, tx: &BdkTransaction) -> Result<(), Error> {
+        let mut prev_txs: HashMap<Txid, BdkTransaction> = HashMap::new();
+        for outpoint in tx.input.iter().map(|i| i.previous_output) {
+            if self.bdk_wallet().tx_graph().get_txout(outpoint).is_some() {
+                continue;
+            }
+            let prev_tx = match prev_txs.entry(outpoint.txid) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let Some(prev_tx) = self.indexer().get_tx(&outpoint.txid.to_string())? else {
+                        return Err(Error::Indexer {
+                            details: format!("the indexer doesn't know the TX spent by {outpoint}"),
+                        });
+                    };
+                    e.insert(prev_tx)
+                }
+            };
+            let txout = prev_tx
+                .output
+                .get(outpoint.vout as usize)
+                .cloned()
+                .ok_or_else(|| Error::Indexer {
+                    details: format!("previous output {outpoint} does not exist"),
+                })?;
+            self.bdk_wallet_mut().insert_txout(outpoint, txout);
+        }
+        Ok(())
+    }
+
     /// Whether the BDK wallet knows the TX but no longer holds it as canonical, as it was replaced
     /// or evicted before confirming.
     #[cfg(feature = "_online")]

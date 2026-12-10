@@ -3197,6 +3197,8 @@ impl Wallet {
         {
             return Err(swap_invalid("swap transaction is not known to the indexer"));
         }
+        // the swap TX spends foreign outputs, which BDK needs to verify its signatures
+        self.insert_foreign_prev_txouts(&tx)?;
         let seen_at = now().unix_timestamp() as u64;
         self.bdk_wallet_mut().apply_unconfirmed_txs([(tx, seen_at)]);
         let txn = self.database().begin_transaction()?;

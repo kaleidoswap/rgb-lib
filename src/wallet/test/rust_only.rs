@@ -7065,7 +7065,7 @@ fn import_asset_contract_repairs_partial_persistence() {
 #[cfg(feature = "electrum")]
 #[test]
 #[parallel]
-fn import_asset_contract_serializes_concurrent_calls() {
+fn import_asset_contract_refuses_a_second_instance() {
     initialize();
 
     let mut issuer = get_funded_party!();
@@ -7077,17 +7077,18 @@ fn import_asset_contract_serializes_concurrent_calls() {
         .unwrap();
     let wallet_data = recipient.wallet.wallet_data().clone();
     let keys = recipient.wallet.get_keys();
-    let first_wallet = recipient.wallet;
-    let second_wallet = Wallet::new(wallet_data.clone(), keys.clone()).unwrap();
-    let first_contract = contract.clone();
-    let (first, second) = std::thread::scope(|scope| {
-        let first = scope.spawn(move || first_wallet.import_asset_contract(first_contract));
-        let second = scope.spawn(move || second_wallet.import_asset_contract(contract));
-        (
-            first.join().unwrap().unwrap(),
-            second.join().unwrap().unwrap(),
-        )
-    });
+    // the directory lock keeps a second instance from importing concurrently on the same
+    // wallet, so the imports of the only instance there can be run one after the other
+    assert!(matches!(
+        Wallet::new(wallet_data.clone(), keys.clone()),
+        Err(Error::WalletAlreadyOpen { .. })
+    ));
+    let first = recipient
+        .wallet
+        .import_asset_contract(contract.clone())
+        .unwrap();
+    let second = recipient.wallet.import_asset_contract(contract).unwrap();
+    drop(recipient);
 
     assert_eq!(first.asset_id, asset.asset_id);
     assert_eq!(second.asset_id, asset.asset_id);

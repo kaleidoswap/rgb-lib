@@ -507,6 +507,16 @@ pub trait WalletOnline: WalletOffline {
     ) -> Result<BdkTransaction, Error> {
         let tx = self.broadcast_tx(tx)?;
 
+        // a TX with foreign inputs (e.g. an on-chain swap) is only accepted by BDK once it knows
+        // the outputs they spend. The TX is on the network already, so failing to fetch them only
+        // delays its outputs until the next sync
+        if let Err(e) = self.insert_foreign_prev_txouts(&tx) {
+            warn!(
+                self.logger(),
+                "Could not fetch the outputs spent by the broadcast TX: {e}"
+            );
+        }
+
         // apply the broadcast TX into BDK directly so its outputs are immediately visible
         // (revealed change SPKs match without needing a wallet sync)
         let seen_at = now().unix_timestamp() as u64;
