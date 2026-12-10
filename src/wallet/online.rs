@@ -7256,10 +7256,14 @@ pub trait WalletOnline: WalletOffline {
         Ok(input_unspents)
     }
 
+    /// The data an operation spending the wallet's RGB UTXOs starts from. The UTXOs reserved by a
+    /// pending operation and the ones in `exclude_outpoints` are left out of the unspents, so they
+    /// are never selected as asset inputs, as extra inputs to pay fees or as change destinations.
     fn get_transfer_begin_data<'txn>(
         &mut self,
         txn: &'txn DbTxn,
         fee_rate: u64,
+        exclude_outpoints: &[Outpoint],
     ) -> Result<
         (
             FeeRate,
@@ -7282,10 +7286,12 @@ pub trait WalletOnline: WalletOffline {
             Some(db_data.asset_transfers),
             Some(db_data.transfers),
         )?;
-        // UTXOs reserved to be spent by a pending operation can't be used
+        // UTXOs reserved to be spent by a pending operation can't be used, nor can the ones the
+        // caller excluded
         let reserved: HashSet<Outpoint> = self
             .get_reserved_colored_outpoints(txn)?
             .into_iter()
+            .chain(exclude_outpoints.iter().cloned())
             .collect();
         unspents.retain(|u| !reserved.contains(&u.utxo.outpoint()));
 
@@ -7726,6 +7732,7 @@ pub trait WalletOnline: WalletOffline {
         sender_transport_endpoint: Option<String>,
         dry_run: bool,
         lock_time: Option<u32>,
+        exclude_outpoints: &[Outpoint],
     ) -> Result<BeginOperationData, Error> {
         if recipient_map.is_empty() || recipient_map.values().any(|v| v.is_empty()) {
             return Err(Error::InvalidRecipientMap);
@@ -7744,7 +7751,7 @@ pub trait WalletOnline: WalletOffline {
         let mut min_invoice_expiration: Option<i64> = None;
 
         let (fee_rate_checked, unspents, input_unspents, mut stock) =
-            self.get_transfer_begin_data(txn, fee_rate)?;
+            self.get_transfer_begin_data(txn, fee_rate, exclude_outpoints)?;
 
         let chainnet: ChainNet = self.bitcoin_network().into();
         let mut witness_recipients: Vec<(ScriptBuf, u64)> = vec![];
@@ -8355,7 +8362,7 @@ pub trait WalletOnline: WalletOffline {
         }
 
         let (fee_rate_checked, unspents, input_unspents, mut stock) =
-            self.get_transfer_begin_data(txn, fee_rate)?;
+            self.get_transfer_begin_data(txn, fee_rate, &[])?;
 
         let assignments_needed = AssignmentsCollection {
             inflation,
@@ -8529,7 +8536,7 @@ pub trait WalletOnline: WalletOffline {
         dry_run: bool,
     ) -> Result<BeginOperationData, Error> {
         let (fee_rate_checked, unspents, input_unspents, mut stock) =
-            self.get_transfer_begin_data(txn, fee_rate)?;
+            self.get_transfer_begin_data(txn, fee_rate, &[])?;
 
         let asset_spend = self.select_rgb_inputs(
             asset.id.clone(),
@@ -8799,7 +8806,7 @@ pub trait WalletOnline: WalletOffline {
         let operation_secret_key = operation_sk.to_bytes().to_vec();
 
         let (fee_rate_checked, unspents, input_unspents, mut stock) =
-            self.get_transfer_begin_data(txn, fee_rate)?;
+            self.get_transfer_begin_data(txn, fee_rate, &[])?;
 
         // refuse to spend the last mint right to avoid leaving the wallet unable to mint
         let mint_rights = input_unspents
@@ -10294,7 +10301,7 @@ pub(crate) fn swap_select_inputs(
                 fungible: gives.amount,
                 ..Default::default()
             };
-            let (_, _, mut input_unspents, _) = wallet.get_transfer_begin_data(txn, 1)?;
+            let (_, _, mut input_unspents, _) = wallet.get_transfer_begin_data(txn, 1, &[])?;
             input_unspents.retain(|u| !excluded.contains(&(u.utxo.txid.as_str(), u.utxo.vout)));
             let selected = wallet.select_rgb_inputs(
                 asset_id,

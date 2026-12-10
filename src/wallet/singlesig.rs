@@ -1290,6 +1290,7 @@ impl Wallet {
             sender_transport_endpoint,
             true,
             lock_time,
+            &[],
         )?;
         self.sign_psbt_impl(&mut begin_op_data.psbt, None)?;
         let res = self.send_end_impl(&txn, &begin_op_data.psbt)?;
@@ -1373,8 +1374,51 @@ impl Wallet {
         dry_run: bool,
         lock_time: Option<u32>,
     ) -> Result<SendBeginResult, Error> {
+        self.send_begin_excluding(
+            online,
+            recipient_map,
+            donation,
+            fee_rate,
+            min_confirmations,
+            expiration_timestamp,
+            sender_transport_endpoint,
+            dry_run,
+            lock_time,
+            vec![],
+        )
+    }
+
+    /// [`send_begin`](Wallet::send_begin) that never spends an outpoint in `exclude_outpoints`.
+    ///
+    /// The excluded UTXOs are left out of the whole selection: they are never asset inputs, extra
+    /// inputs pulled in to pay fees, or destinations of the RGB change. A caller keeping its own
+    /// reservations, or choosing which UTXOs holding an asset a send spends, can so exclude every
+    /// other one. Outpoints the wallet doesn't own are ignored, while a malformed one is refused.
+    ///
+    /// If the UTXOs left don't hold enough of an asset, this fails as `send_begin` does
+    /// ([`Error::InsufficientAssignments`]), and it doesn't fall back to an excluded UTXO.
+    ///
+    /// Returns a PSBT ready to be signed and operation details.
+    pub fn send_begin_excluding(
+        &mut self,
+        online: Online,
+        recipient_map: HashMap<String, Vec<Recipient>>,
+        donation: bool,
+        fee_rate: u64,
+        min_confirmations: u8,
+        expiration_timestamp: u64,
+        sender_transport_endpoint: Option<String>,
+        dry_run: bool,
+        lock_time: Option<u32>,
+        exclude_outpoints: Vec<Outpoint>,
+    ) -> Result<SendBeginResult, Error> {
         info!(self.logger(), "Sending (begin) to: {:?}...", recipient_map);
         self.check_online(online)?;
+        // spell the outpoints as the wallet stores them, refusing malformed ones
+        let exclude = exclude_outpoints
+            .iter()
+            .map(|o| BdkOutPoint::try_from(o).map(Outpoint::from))
+            .collect::<Result<Vec<_>, _>>()?;
         let txn = self.database().begin_transaction()?;
         let begin_op_data = self.send_begin_impl(
             &txn,
@@ -1386,6 +1430,7 @@ impl Wallet {
             sender_transport_endpoint,
             dry_run,
             lock_time,
+            &exclude,
         )?;
         if !dry_run {
             self.update_backup_info(&txn, false)?;
