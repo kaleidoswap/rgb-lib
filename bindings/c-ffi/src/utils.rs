@@ -301,6 +301,7 @@ pub(crate) fn blind_receive(
     online: *const c_char,
     asset_id: *const c_char,
     assignment: *const c_char,
+    receive_amount_policy: *const c_char,
     expiration_timestamp: *const c_char,
     transport_endpoints: *const c_char,
     min_confirmations: *const c_char,
@@ -313,6 +314,8 @@ pub(crate) fn blind_receive(
         serde_json::from_str(&ptr_to_string(transport_endpoints))?;
     let asset_id = convert_optional_string(asset_id);
     let assignment: Assignment = serde_json::from_str(&ptr_to_string(assignment))?;
+    let receive_amount_policy: ReceiveAmountPolicy =
+        serde_json::from_str(&ptr_to_string(receive_amount_policy))?;
     let expiration_timestamp = ptr_to_num(expiration_timestamp)?;
     let min_confirmations = ptr_to_num(min_confirmations)?;
     let encryption = convert_optional_encryption(encryption)?;
@@ -321,6 +324,7 @@ pub(crate) fn blind_receive(
         online,
         asset_id,
         assignment,
+        receive_amount_policy,
         expiration_timestamp,
         transport_endpoints,
         min_confirmations,
@@ -656,6 +660,7 @@ pub(crate) fn inspect_fascia(
     max_fascia_size: *const c_char,
     max_bundles: *const c_char,
     bitcoin_network: *const c_char,
+    asset_schemas: *const c_char,
 ) -> Result<String, Error> {
     let psbt = ptr_to_string(psbt);
     let fascia_path = ptr_to_string(fascia_path);
@@ -663,6 +668,11 @@ pub(crate) fn inspect_fascia(
     let max_fascia_size = ptr_to_num(max_fascia_size)?;
     let max_bundles = ptr_to_num(max_bundles)?;
     let bitcoin_network = BitcoinNetwork::from_str(&ptr_to_string(bitcoin_network))?;
+    let asset_schemas: Option<HashMap<String, AssetSchema>> =
+        match convert_optional_string(asset_schemas) {
+            Some(json) => Some(serde_json::from_str(&json)?),
+            None => None,
+        };
     let res = rgb_lib::no_wallet::inspect_fascia(
         psbt,
         fascia_path,
@@ -670,6 +680,7 @@ pub(crate) fn inspect_fascia(
         max_fascia_size,
         max_bundles,
         bitcoin_network,
+        asset_schemas,
     )?;
     Ok(serde_json::to_string(&res)?)
 }
@@ -1202,6 +1213,7 @@ pub(crate) fn witness_receive(
     online: *const c_char,
     asset_id: *const c_char,
     assignment: *const c_char,
+    receive_amount_policy: *const c_char,
     expiration_timestamp: *const c_char,
     transport_endpoints: *const c_char,
     min_confirmations: *const c_char,
@@ -1215,6 +1227,8 @@ pub(crate) fn witness_receive(
         serde_json::from_str(&ptr_to_string(transport_endpoints))?;
     let asset_id = convert_optional_string(asset_id);
     let assignment: Assignment = serde_json::from_str(&ptr_to_string(assignment))?;
+    let receive_amount_policy: ReceiveAmountPolicy =
+        serde_json::from_str(&ptr_to_string(receive_amount_policy))?;
     let expiration_timestamp = ptr_to_num(expiration_timestamp)?;
     let min_confirmations = ptr_to_num(min_confirmations)?;
     let encryption = convert_optional_encryption(encryption)?;
@@ -1224,6 +1238,7 @@ pub(crate) fn witness_receive(
         online,
         asset_id,
         assignment,
+        receive_amount_policy,
         expiration_timestamp,
         transport_endpoints,
         min_confirmations,

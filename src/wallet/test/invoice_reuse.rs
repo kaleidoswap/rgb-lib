@@ -34,6 +34,7 @@ fn reusable_receive(
             Some(party.online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -46,6 +47,7 @@ fn reusable_receive(
             Some(party.online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -165,6 +167,134 @@ fn reusable_witness_invoice() {
     send_twice_to_reusable_invoice(true);
 }
 
+/// Each transfer to a reusable invoice is checked against its receive amount policy.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn reusable_invoice_receive_amount_policy() {
+    initialize();
+
+    let amount: u64 = 66;
+
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+
+    // an allocation per transfer, as the change of a pending transfer is not spendable yet
+    let asset = party.issue_asset_nia(Some(&[AMOUNT, AMOUNT * 2, AMOUNT * 3]));
+
+    let receive_data = rcv_party
+        .wallet
+        .blind_receive(
+            Some(rcv_party.online),
+            None,
+            Assignment::Fungible(amount),
+            ReceiveAmountPolicy::Exact,
+            default_rcv_expiration(),
+            TRANSPORT_ENDPOINTS.clone(),
+            MIN_CONFIRMATIONS,
+            None,
+            Some(3),
+        )
+        .unwrap();
+
+    // no blocks are mined (e.g. by other tests) until the 3rd transfer has been accepted
+    let guard = stop_mining();
+
+    // the 1st transfer pays the requested amount and is accepted
+    let recipient_map = reuse_recipient_map(&asset.asset_id, &receive_data, amount, false);
+    let txid_1 = party.send_retry(&recipient_map);
+    rcv_party.wait_for_refresh(None);
+    party.wait_for_refresh(Some(&asset.asset_id));
+    assert!(party.check_test_transfer_status_sender(&txid_1, TransferStatus::WaitingConfirmations));
+
+    // the 2nd transfer pays another amount and is refused
+    let recipient_map = reuse_recipient_map(&asset.asset_id, &receive_data, amount + 1, false);
+    let txid_2 = party.send_retry(&recipient_map);
+    rcv_party.wait_for_refresh(None);
+    party.wait_for_refresh(Some(&asset.asset_id));
+    assert!(party.check_test_transfer_status_sender(&txid_2, TransferStatus::Failed));
+    let failed = incoming_transfers(&rcv_party, None, TransferStatus::Failed);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(
+        failed[0].receive_amount_policy,
+        Some(ReceiveAmountPolicy::Exact)
+    );
+
+    // the 3rd transfer pays the requested amount again and is accepted, so the 2nd was refused
+    // for its amount
+    let recipient_map = reuse_recipient_map(&asset.asset_id, &receive_data, amount, false);
+    let txid_3 = party.send_retry(&recipient_map);
+    rcv_party.wait_for_refresh(None);
+    party.wait_for_refresh(Some(&asset.asset_id));
+    assert!(party.check_test_transfer_status_sender(&txid_3, TransferStatus::WaitingConfirmations));
+
+    // the 1st and 3rd transfers settle
+    drop(guard);
+    mine(false);
+    rcv_party.wait_for_refresh(None);
+    party.wait_for_refresh(Some(&asset.asset_id));
+    assert!(party.check_test_transfer_status_sender(&txid_1, TransferStatus::Settled));
+    assert!(party.check_test_transfer_status_sender(&txid_3, TransferStatus::Settled));
+    let settled = incoming_transfers(&rcv_party, Some(&asset.asset_id), TransferStatus::Settled);
+    assert_eq!(settled.len(), 2);
+    assert!(
+        settled
+            .iter()
+            .all(|t| t.assignments == vec![Assignment::Fungible(amount)])
+    );
+}
+
+/// A payment added to a reusable invoice is discovered again after its refresh rolls back.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn reusable_invoice_refresh_rollback() {
+    initialize();
+
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+    let asset = party.issue_asset_nia(Some(&[AMOUNT, AMOUNT * 2]));
+    let receive_data = reusable_receive(&mut rcv_party, false, Some(2), None).unwrap();
+    let recipient_map = reuse_recipient_map(&asset.asset_id, &receive_data, 66, false);
+    let _guard = stop_mining();
+
+    // Fill the receive created with the invoice, so discovery must add the next transfer.
+    let txid_1 = party.send_retry(&recipient_map);
+    rcv_party.wait_for_refresh(None);
+    party.wait_for_refresh(Some(&asset.asset_id));
+    assert!(party.check_test_transfer_status_sender(&txid_1, TransferStatus::WaitingConfirmations));
+    assert_eq!(all_transfers(&rcv_party).len(), 1);
+
+    let txid_2 = party.send_retry(&recipient_map);
+    let txn = rcv_party.wallet.database().begin_transaction().unwrap();
+    let result = rcv_party
+        .wallet
+        .refresh_impl(&txn, None, vec![], true)
+        .unwrap();
+    assert!(result.values().all(|r| r.failure.is_none()));
+    assert_eq!(txn.iter_transfers().unwrap().len(), 2);
+    assert!(txn.iter_batch_transfers().unwrap().iter().any(|batch| {
+        batch.txid.as_deref() == Some(txid_2.as_str())
+            && batch.status == TransferStatus::WaitingConfirmations
+    }));
+    drop(txn);
+    assert_eq!(all_transfers(&rcv_party).len(), 1);
+
+    // The rolled-back transfer must still be pending on the proxy and discoverable.
+    refresh_once(&mut rcv_party);
+    let transfers = incoming_transfers(
+        &rcv_party,
+        Some(&asset.asset_id),
+        TransferStatus::WaitingConfirmations,
+    );
+    assert_eq!(transfers.len(), 2);
+    assert!(
+        transfers
+            .iter()
+            .any(|t| t.txid.as_deref() == Some(txid_2.as_str()))
+    );
+}
+
 /// A copy of a transfer (the same payment posted with a different sender key) to a reusable
 /// invoice is refused, so the payment is only credited once.
 #[cfg(feature = "electrum")]
@@ -178,7 +308,8 @@ fn reusable_invoice_payment_copy_refused() {
     let mut party = get_funded_party!();
     let mut rcv_party = get_funded_party!();
 
-    let asset = party.issue_asset_nia(None);
+    // an allocation per transfer, as the change of a pending transfer is not spendable yet
+    let asset = party.issue_asset_nia(Some(&[AMOUNT, AMOUNT * 2]));
 
     // the recipient accepts cleartext consignments, so the copy can be posted as-is
     let receive_data =
@@ -210,22 +341,39 @@ fn reusable_invoice_payment_copy_refused() {
         &party.consignment_hash_sender(&txid),
     );
 
-    // the copy is discovered and refused, getting no asset, as the invoice has none
-    rcv_party.wait_for_refresh(None);
-    assert_eq!(
-        incoming_transfers(&rcv_party, None, TransferStatus::Failed).len(),
-        1
+    // the copy takes the other quota slot
+    assert_matches!(
+        party.send_result(&recipient_map),
+        Err(Error::InvoiceQuotaExceeded)
     );
 
-    // the original transfer settles, credited once
+    // the copy is refused on discovery and deleted from the proxy, without a local transfer
+    refresh_once(&mut rcv_party);
+    assert_eq!(all_transfers(&rcv_party).len(), 1);
+
+    // its quota slot is free for another payment
+    let txid_2 = party.send_retry(&recipient_map);
+    refresh_once(&mut rcv_party);
+    assert_eq!(
+        incoming_transfers(
+            &rcv_party,
+            Some(&asset.asset_id),
+            TransferStatus::WaitingConfirmations
+        )
+        .len(),
+        2
+    );
+
+    // both transfers settle, each credited once
     party.wait_for_refresh(Some(&asset.asset_id));
     drop(guard);
     mine(false);
     rcv_party.wait_for_refresh(None);
     party.wait_for_refresh(Some(&asset.asset_id));
     assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::Settled));
+    assert!(party.check_test_transfer_status_sender(&txid_2, TransferStatus::Settled));
     let balance = rcv_party.get_asset_balance(&asset.asset_id);
-    assert_eq!(balance.settled, amount);
+    assert_eq!(balance.settled, amount * 2);
 }
 
 /// Post to a reusable invoice a transfer whose consignment isn't one, in cleartext.
@@ -322,11 +470,9 @@ fn reusable_invoice_failed_transfer_delete_retried() {
     let recipient_map = reuse_recipient_map(&asset.asset_id, &receive_data, amount, false);
     let _guard = stop_mining();
     let txid = party.send_retry(&recipient_map);
-    refresh_once(&mut rcv_party);
-    party.wait_for_refresh(Some(&asset.asset_id));
 
-    // a copy of the transfer (with another sender key) passes the checks made when discovering it
-    // but fails once processed, as its payment has already been received
+    // a copy of the transfer (with another sender key), discovered along with it, fails once
+    // processed, as its payment has already been received
     let consignment_path = party
         .wallet
         .get_send_consignment_path(&asset.asset_id, &txid);
@@ -338,7 +484,15 @@ fn reusable_invoice_failed_transfer_delete_retried() {
         &party.consignment_hash_sender(&txid),
     );
     MOCK_TRANSFER_DELETE_FAILURES.replace(1);
-    refresh_once(&mut rcv_party);
+    // the transfers are processed in the order of their proxy IDs, which are random: a copy coming
+    // first is refused on the following refresh, once the original has been received
+    for _ in 0..2 {
+        refresh_once(&mut rcv_party);
+        if !incoming_transfers(&rcv_party, None, TransferStatus::Failed).is_empty() {
+            break;
+        }
+    }
+    party.wait_for_refresh(Some(&asset.asset_id));
     assert_eq!(
         incoming_transfers(&rcv_party, None, TransferStatus::Failed).len(),
         1
@@ -554,6 +708,7 @@ fn reusable_invoice_transfers_deleted_after_deadline() {
             Some(rcv_party.online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             expiration as u64,
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -658,6 +813,7 @@ fn reuse_fail() {
         None,
         None,
         Assignment::Any,
+        ReceiveAmountPolicy::Whatever,
         default_rcv_expiration(),
         vec![],
         MIN_CONFIRMATIONS,
@@ -669,6 +825,7 @@ fn reuse_fail() {
         None,
         None,
         Assignment::Any,
+        ReceiveAmountPolicy::Whatever,
         default_rcv_expiration(),
         vec![],
         MIN_CONFIRMATIONS,
@@ -677,4 +834,73 @@ fn reuse_fail() {
         None,
     );
     assert_matches!(result, Err(Error::InvalidQuota { details: m }) if m == "a reusable invoice requires transport endpoints");
+}
+
+/// Pay a reusable blind invoice twice, the 2nd time with the change of the 1st.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn reusable_blind_invoice_repeat_payer() {
+    initialize();
+
+    let amount: u64 = 66;
+
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+
+    // a single allocation, so the 2nd transfer spends the change of the 1st
+    let asset = party.issue_asset_nia(None);
+
+    let receive_data = reusable_receive(&mut rcv_party, false, Some(2), None).unwrap();
+    let recipient_map = reuse_recipient_map(&asset.asset_id, &receive_data, amount, false);
+    for _ in 0..2 {
+        let txid = party.send_retry(&recipient_map);
+        rcv_party.wait_for_refresh(None);
+        party.wait_for_refresh(Some(&asset.asset_id));
+        mine(false);
+        rcv_party.wait_for_refresh(None);
+        party.wait_for_refresh(Some(&asset.asset_id));
+        assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::Settled));
+    }
+
+    assert_eq!(
+        incoming_transfers(&rcv_party, Some(&asset.asset_id), TransferStatus::Settled).len(),
+        2
+    );
+    let balance = rcv_party.get_asset_balance(&asset.asset_id);
+    assert_eq!(balance.settled, amount * 2);
+    assert_eq!(balance.spendable, amount * 2);
+}
+
+/// A payment to a reusable blind invoice is refused if the TX creating the blinded UTXO was
+/// replaced (RBF) before confirming, after an earlier payment to the invoice was accepted: the
+/// UTXO, which that payment refers to, is not dropped but does not exist.
+#[cfg(feature = "electrum")]
+#[test]
+#[serial]
+fn reusable_blind_invoice_utxo_replaced() {
+    initialize();
+    let amount: u64 = 66;
+    let mut party = get_funded_party!();
+    // an allocation per transfer, as the change of a pending transfer is not spendable yet
+    let asset = party.issue_asset_nia(Some(&[AMOUNT, AMOUNT * 2]));
+    let (mut rcv_party, utxo, replace) = party_with_replaceable_utxo();
+
+    // the only colored UTXO of the recipient gets blinded and receives a 1st payment
+    let receive_data = reusable_receive(&mut rcv_party, false, Some(2), None).unwrap();
+    let recipient_map = reuse_recipient_map(&asset.asset_id, &receive_data, amount, false);
+    let txid_1 = party.send_retry(&recipient_map);
+    rcv_party.wait_for_refresh(None);
+    party.wait_for_refresh(Some(&asset.asset_id));
+    assert!(party.check_test_transfer_status_sender(&txid_1, TransferStatus::WaitingConfirmations));
+
+    // the payer replaces the TX of the UTXO
+    replace();
+    rcv_party.sync_keychains(SyncStrategy::FastSync);
+    assert!(!rcv_party.listed_utxo(&utxo).unwrap().exists);
+
+    // the 2nd payment is refused
+    let txid_2 = party.send_retry(&recipient_map);
+    rcv_party.wait_for_refresh(None);
+    party.wait_for_transfer_status_sender(Some(&asset.asset_id), &txid_2, TransferStatus::Failed);
 }

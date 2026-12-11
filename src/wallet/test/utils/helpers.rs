@@ -1,5 +1,14 @@
 use super::*;
 
+/// Restore permissions on every exit path, including panics.
+pub(crate) struct RestorePermissions<'a>(pub(crate) &'a Path, pub(crate) fs::Permissions);
+
+impl Drop for RestorePermissions<'_> {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(self.0, self.1.clone());
+    }
+}
+
 /// A data dir of its own for a test that doesn't call `initialize()`.
 ///
 /// `initialize()` runs `regtest.sh prepare_tests_environment`, which wipes the shared
@@ -322,42 +331,16 @@ pub(crate) fn get_funded_noutxo_party(
 }
 
 #[cfg(feature = "_online")]
-pub(crate) fn send_to_address(address: String) {
-    send_sats_to_address(address, None);
+pub(crate) fn send_to_address(address: String) -> String {
+    send_sats_to_address(address, None)
 }
 
+/// Sends `sats` (1 BTC by default) from the miner wallet to `address`, returning the txid.
 #[cfg(feature = "_online")]
-pub(crate) fn send_sats_to_address(address: String, sats: Option<u64>) {
+pub(crate) fn send_sats_to_address(address: String, sats: Option<u64>) -> String {
     let amt = BdkAmount::from_sat(sats.unwrap_or(100_000_000));
     let btc_str = amt.to_string_in(Denomination::Bitcoin);
-    let t_0 = OffsetDateTime::now_utc();
-    let bitcoin_cli = bitcoin_cli();
-    loop {
-        if (OffsetDateTime::now_utc() - t_0).as_seconds_f32() > 120.0 {
-            panic!("could not send to address ({QUEUE_DEPTH_EXCEEDED})");
-        }
-        let output = Command::new("docker")
-            .stdin(Stdio::null())
-            .arg("compose")
-            .args(&bitcoin_cli)
-            .arg("-rpcwallet=miner")
-            .arg("sendtoaddress")
-            .arg(&address)
-            .arg(&btc_str)
-            .output()
-            .expect("failed to fund wallet");
-        if !output.status.success()
-            && String::from_utf8(output.stderr)
-                .unwrap()
-                .contains(QUEUE_DEPTH_EXCEEDED)
-        {
-            eprintln!("work queue depth exceeded");
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            continue;
-        }
-        assert!(output.status.success());
-        break;
-    }
+    miner_cli(&["sendtoaddress", &address, &btc_str])
 }
 
 #[cfg(feature = "_online")]
@@ -443,6 +426,8 @@ pub(crate) fn validation_options(offchain_txid: Option<&str>) -> ValidationOptio
     ValidationOptions {
         bitcoin_network: BitcoinNetwork::Regtest,
         offchain_txid: offchain_txid.map(str::to_string),
+        expected_asset_id: None,
+        inspect: None,
     }
 }
 
@@ -498,6 +483,82 @@ pub(crate) fn input_assignment(input: &RgbInputInfo) -> &Assignment {
 #[cfg(feature = "electrum")]
 pub(crate) fn input_vin(input: &RgbInputInfo) -> u32 {
     input.vin.expect("input vin should be resolved")
+}
+
+/// The transitions in the fascia of an operation on the asset with the given schema, sorted by
+/// type, as reported both by the inspection of the wallet of `party`, which checks the transitions
+/// against the schema and runs its scripts on what they spend, and by the wallet-less one given
+/// the schema, which checks their structure: both have to accept the fascia and to report the
+/// same transitions, with the same assignments in output. The returned ones are the wallet's.
+#[cfg(feature = "electrum")]
+pub(crate) fn inspect_schema_rules_transitions(
+    party: &SinglesigParty,
+    psbt: &str,
+    fascia_path: &str,
+    entropy: u64,
+    asset_id: &str,
+    asset_schema: AssetSchema,
+) -> Vec<RgbTransitionInfo> {
+    let wallet_inspection = party
+        .wallet
+        .inspect_fascia(
+            psbt.to_string(),
+            fascia_path.to_string(),
+            Some(entropy),
+            MAX_FASCIA_SIZE,
+            MAX_FASCIA_BUNDLES,
+        )
+        .unwrap();
+    let inspection = inspect_fascia(
+        psbt.to_string(),
+        fascia_path.to_string(),
+        Some(entropy),
+        MAX_FASCIA_SIZE,
+        MAX_FASCIA_BUNDLES,
+        BitcoinNetwork::Regtest,
+        Some(HashMap::from([(asset_id.to_string(), asset_schema)])),
+    )
+    .unwrap();
+    let transitions = |inspection: RgbInspection| {
+        assert_eq!(inspection.operations.len(), 1);
+        let operation = inspection.operations.into_iter().next().unwrap();
+        assert_eq!(operation.asset_id, asset_id);
+        assert_eq!(operation.checked_schema, Some(asset_schema));
+        let mut transitions = operation.transitions;
+        transitions.sort_by_key(|t| (t.r#type as u8, t.opid.clone()));
+        transitions
+    };
+    let summary = |transitions: &[RgbTransitionInfo]| -> Vec<_> {
+        transitions
+            .iter()
+            .map(|t| {
+                let assignments: Vec<_> = t.outputs.iter().map(|o| o.assignment.clone()).collect();
+                (t.r#type, t.opid.clone(), assignments)
+            })
+            .collect()
+    };
+    let wallet_transitions = transitions(wallet_inspection);
+    assert_eq!(
+        summary(&wallet_transitions),
+        summary(&transitions(inspection))
+    );
+    wallet_transitions
+}
+
+/// The types of the transitions [`inspect_schema_rules_transitions`] returns.
+#[cfg(feature = "electrum")]
+pub(crate) fn inspect_schema_rules(
+    party: &SinglesigParty,
+    psbt: &str,
+    fascia_path: &str,
+    entropy: u64,
+    asset_id: &str,
+    asset_schema: AssetSchema,
+) -> Vec<TypeOfTransition> {
+    inspect_schema_rules_transitions(party, psbt, fascia_path, entropy, asset_id, asset_schema)
+        .into_iter()
+        .map(|t| t.r#type)
+        .collect()
 }
 
 /// A recipient of the given `assignment` paying the blind receive described by `receive_data`,
@@ -798,6 +859,7 @@ pub(crate) type ReceiveFn = fn(
     Option<Online>,
     Option<String>,
     Assignment,
+    ReceiveAmountPolicy,
     u64,
     Vec<String>,
     u8,
@@ -806,7 +868,9 @@ pub(crate) type ReceiveFn = fn(
 
 /// Request, with the given receive API, every assignment kind for no asset and for an asset of
 /// each schema, checking that either the request is refused as invalid or the invoice and the
-/// transfer carry the expected assignment.
+/// transfer carry the expected assignment. The [`ReceiveAmountPolicy::Exact`] policy is requested,
+/// checking it's refused for an assignment without an amount, which is then requested with
+/// [`ReceiveAmountPolicy::Whatever`].
 #[cfg(feature = "electrum")]
 pub(crate) fn check_receive_schema_assignment_combinations(
     party: &mut SinglesigParty,
@@ -831,17 +895,37 @@ pub(crate) fn check_receive_schema_assignment_combinations(
         .collect();
     for (schema, asset_id) in schemas {
         for assignment in &assignments {
-            let result = receive(
-                &mut party.wallet,
-                Some(party.online),
-                asset_id.clone(),
-                assignment.clone(),
-                default_rcv_expiration(),
-                TRANSPORT_ENDPOINTS.clone(),
-                MIN_CONFIRMATIONS,
-                None,
-            );
             let context = format!("schema {schema:?}, assignment {assignment:?}");
+            let mut receive_with_policy = |receive_amount_policy| {
+                receive(
+                    &mut party.wallet,
+                    Some(party.online),
+                    asset_id.clone(),
+                    assignment.clone(),
+                    receive_amount_policy,
+                    default_rcv_expiration(),
+                    TRANSPORT_ENDPOINTS.clone(),
+                    MIN_CONFIRMATIONS,
+                    None,
+                )
+            };
+            let mut receive_amount_policy = ReceiveAmountPolicy::Exact;
+            let mut result = receive_with_policy(receive_amount_policy);
+            // the assignments without an amount to check
+            if matches!(
+                assignment,
+                Assignment::NonFungible
+                    | Assignment::LinkRight
+                    | Assignment::MintRight
+                    | Assignment::Any
+            ) {
+                assert!(
+                    matches!(result, Err(Error::NoReceiveAmount)),
+                    "{context}: {result:?}"
+                );
+                receive_amount_policy = ReceiveAmountPolicy::Whatever;
+                result = receive_with_policy(receive_amount_policy);
+            }
             let Some(expected) = expected_receive_assignment(schema, assignment) else {
                 assert_matches!(result, Err(Error::InvalidAssignment));
                 continue;
@@ -855,6 +939,11 @@ pub(crate) fn check_receive_schema_assignment_combinations(
             assert_eq!(invoice_data.assignment, expected, "{context}");
             let transfer = party.get_test_transfer_recipient(&receive_data.recipient_id);
             assert_eq!(transfer.requested_assignment, Some(expected), "{context}");
+            assert_eq!(
+                transfer.receive_amount_policy,
+                Some(receive_amount_policy),
+                "{context}"
+            );
         }
     }
 }
@@ -897,6 +986,7 @@ pub(crate) fn post_test_consignment(
             consignment_path,
             &now().unix_timestamp().to_string(),
             "0",
+            &mut false,
         )
         .unwrap();
     assert_eq!(res.result, Some(true), "{:?}", res.error);
@@ -1184,6 +1274,102 @@ pub(crate) fn expires_at_proxy(expires_at: String) -> (mockito::ServerGuard, moc
     (server, mock)
 }
 
+// proxy that forwards every call to the real one, except calls to `fail_method` that are answered
+// with an error with the given code, after the real proxy has handled them if `forward_failed`
+// (e.g. a consignment stored, then reported as not) or without forwarding them otherwise; it also
+// returns its transport endpoint
+#[cfg(feature = "electrum")]
+pub(crate) fn proxy_failing(
+    fail_method: &'static str,
+    forward_failed: bool,
+    code: i64,
+) -> (mockito::ServerGuard, mockito::Mock, String) {
+    let mut server = mockito::Server::new();
+    let mock = server
+        .mock("POST", "/json-rpc")
+        .with_body_from_request(move |req| {
+            let body = req.body().unwrap().clone();
+            let fail = String::from_utf8_lossy(&body).contains(fail_method);
+            let forwarded = if fail && !forward_failed {
+                vec![]
+            } else {
+                forward_to_proxy(req, body)
+            };
+            if fail {
+                return format!(
+                    r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":{code},"message":"error"}}}}"#
+                )
+                .into_bytes();
+            }
+            forwarded
+        })
+        .expect_at_least(1)
+        .create();
+    let endpoint = format!("rpc://{}/json-rpc", server.host_with_port());
+    (server, mock, endpoint)
+}
+
+// TCP relay to the proxy that can be stopped, for the proxy to be reachable through the transport
+// endpoint of the relay only until then
+#[cfg(feature = "electrum")]
+pub(crate) struct ProxyRelay {
+    pub(crate) endpoint: String,
+    addr: SocketAddr,
+    stopped: Arc<AtomicBool>,
+    acceptor: JoinHandle<()>,
+}
+
+#[cfg(feature = "electrum")]
+impl ProxyRelay {
+    pub(crate) fn start() -> Self {
+        Self::start_at(SocketAddr::from(([127, 0, 0, 1], 0)))
+    }
+
+    // start relaying at the given address, e.g. the one of a relay that has been stopped
+    pub(crate) fn start_at(addr: SocketAddr) -> Self {
+        let listener = TcpListener::bind(addr).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let acceptor = std::thread::spawn({
+            let stopped = stopped.clone();
+            move || {
+                for client in listener.incoming() {
+                    if stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let client = client.unwrap();
+                    let proxy = TcpStream::connect(PROXY_HOST.split('/').next().unwrap()).unwrap();
+                    for (mut from, mut to) in [
+                        (client.try_clone().unwrap(), proxy.try_clone().unwrap()),
+                        (proxy, client),
+                    ] {
+                        std::thread::spawn(move || {
+                            let _ = io::copy(&mut from, &mut to);
+                            let _ = to.shutdown(Shutdown::Write);
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            endpoint: format!("rpc://{addr}/json-rpc"),
+            addr,
+            stopped,
+            acceptor,
+        }
+    }
+
+    // stop relaying: connections to the transport endpoint are refused from now on, until a
+    // relay is started at the returned address
+    pub(crate) fn stop(self) -> SocketAddr {
+        self.stopped.store(true, Ordering::Relaxed);
+        // wake the acceptor up, for it to close the listener
+        let _ = TcpStream::connect(self.addr);
+        self.acceptor.join().unwrap();
+        self.addr
+    }
+}
+
 // forward a request received by a mock proxy to the real one, returning its response body
 #[cfg(feature = "electrum")]
 fn forward_to_proxy(req: &mockito::Request, body: Vec<u8>) -> Vec<u8> {
@@ -1202,4 +1388,79 @@ fn forward_to_proxy(req: &mockito::Request, body: Vec<u8>) -> Vec<u8> {
     })
     .join()
     .unwrap()
+}
+
+/// The payer pays the colored address of a witness receive invoice, the wallet fast syncs, as it
+/// does on its own, and sees the TX while it is unconfirmed, then the payer replaces it (RBF), gets
+/// the replacement mined and the wallet fast syncs again.
+/// Returns the wallet, the output the first TX paid and the replacement's txid.
+#[cfg(feature = "electrum")]
+pub(crate) fn received_then_replaced(
+    replacement_pays_us: bool,
+) -> (SinglesigParty, Outpoint, String) {
+    initialize();
+    let mut party = get_funded_party!();
+    // the address a payer gets from the invoice of a witness receive
+    let colored = party.witness_receive().address.unwrap();
+    let elsewhere = miner_cli(&["getnewaddress"]);
+    let coin = miner_coin(100_000);
+
+    let first = miner_send(&coin, &[(&colored, "0.00005"), (&elsewhere, "0.00094")]);
+    let received = Outpoint {
+        txid: first.clone(),
+        vout: 0,
+    };
+    let mut seen = None;
+    let synced = || {
+        party.sync_keychains(SyncStrategy::FastSync);
+        seen = party.listed_utxo(&received);
+        seen.is_some()
+    };
+    assert!(
+        wait_for_function(synced, 30, 500),
+        "the wallet never saw {received}"
+    );
+    let seen = seen.unwrap();
+    assert!(seen.exists);
+
+    let replacement = if replacement_pays_us {
+        miner_send(&coin, &[(&colored, "0.0000033"), (&elsewhere, "0.0008967")])
+    } else {
+        miner_send(&coin, &[(&elsewhere, "0.0009")])
+    };
+    mine(false);
+    assert!(
+        miner_cli(&["gettxout", &first, "0"]).is_empty(),
+        "the first TX is gone"
+    );
+    party.sync_keychains(SyncStrategy::FastSync);
+    (party, received, replacement)
+}
+
+/// A wallet whose only colored UTXO is unconfirmed and was created by a payer, who can replace
+/// its TX: the payer pays the address of a witness receive the wallet then fails, so the UTXO is
+/// not kept for it anymore and a blind receive can pick it. Returns the wallet, the UTXO and the
+/// replacement, a TX not paying the wallet that is yet to be broadcast.
+#[cfg(feature = "electrum")]
+pub(crate) fn party_with_replaceable_utxo() -> (SinglesigParty, Outpoint, impl FnOnce()) {
+    let mut party = get_funded_noutxo_party!();
+    let receive_data = party.witness_receive();
+    let colored = receive_data.address.unwrap();
+    let elsewhere = miner_cli(&["getnewaddress"]);
+    let coin = miner_coin(100_000);
+
+    let txid = miner_send(&coin, &[(&colored, "0.00005"), (&elsewhere, "0.00094")]);
+    let utxo = Outpoint { txid, vout: 0 };
+    let synced = || {
+        party.sync_keychains(SyncStrategy::FastSync);
+        party.listed_utxo(&utxo).is_some_and(|u| u.exists)
+    };
+    assert!(wait_for_function(synced, 30, 500));
+    assert!(party.fail_transfers_single(receive_data.batch_transfer_idx));
+
+    let replace = move || {
+        miner_send(&coin, &[(&elsewhere, "0.0009")]);
+        mine(false);
+    };
+    (party, utxo, replace)
 }

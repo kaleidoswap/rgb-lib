@@ -16,6 +16,8 @@ const SIGNED_TX_FILE: &str = "signed.tx";
 const SIGNED_PSBT_FILE: &str = "signed.psbt";
 /// Signed TX released to a recipient, saved to broadcast it again until the broadcast deadline
 const RECEIVED_SIGNED_TX_FILE: &str = "rcv_signed.tx";
+/// Mark of an outgoing transfer cancelled while ending it, saved to tell so when it's ended again
+pub(crate) const SEND_CANCELLED_FILE: &str = "send_cancelled";
 
 const MIN_FEE_RATE: u64 = 1;
 
@@ -101,6 +103,21 @@ fn get_ack_signed(
     let digest = sha256_digest(get_ack_message(transfer_ids, &timestamp).as_bytes());
     let signature = hex::encode(sign_ed25519(sender_sk, &digest));
     proxy_client.get_ack(transfer_ids, &signature, &timestamp)
+}
+
+/// Revoke the signed TXs of the operation of `transfer_ids` on the sender proxy (`ack.clean`),
+/// signing the request with the operation (sender) key.
+fn clean_ack_signed(
+    proxy_client: &ProxyClient,
+    transfer_ids: &[String],
+    sender_sk: &ed25519_dalek::SigningKey,
+) -> Result<CleanAckOutcome, Error> {
+    let mut transfer_ids = transfer_ids.to_vec();
+    transfer_ids.sort();
+    let digest = sha256_digest(transfer_ids.concat().as_bytes());
+    let sig = hex::encode(sign_ed25519(sender_sk, &digest));
+    let res = proxy_client.clean_ack(&transfer_ids, &sig)?;
+    clean_ack_outcome(res.error)
 }
 
 /// List the transfers to an invoice on a recipient proxy (`transfer.list`), signing the request
@@ -366,9 +383,16 @@ fn paying_mint_opid(
 /// it dropped its data): the ACKs cannot be retrieved anymore, so the caller falls back to
 /// checking whether the TX was broadcast. That case returns `Ok(())`. Any other proxy response
 /// cannot be unambiguously interpreted safely and is surfaced as an error.
+///
+/// An invalid content signature is not a valid answer to `ack.get`, which carries no content, so
+/// it's surfaced as a generic proxy error: [`Error::InvalidContentSignature`] is only returned
+/// for a batch settled as untrusted (see `settle_untrusted_batch`), which is what denying its
+/// fail relies upon.
 fn check_get_ack_error(err: JsonRpcError) -> Result<(), Error> {
+    let details = err.details();
     match map_proxy_error(err) {
         Error::OperationNotFound => Ok(()),
+        Error::InvalidContentSignature => Err(Error::Proxy { details }),
         e => Err(e),
     }
 }
@@ -409,6 +433,12 @@ pub trait WalletOnline: WalletOffline {
 
     fn broadcast_tx(&self, tx: BdkTransaction) -> Result<BdkTransaction, Error> {
         let txid = tx.compute_txid().to_string();
+        #[cfg(test)]
+        if mock_broadcast_fail() {
+            return Err(Error::FailedBroadcast {
+                details: s!("mocked broadcast failure"),
+            });
+        }
         let indexer = self.indexer();
         match indexer.broadcast(&tx) {
             Ok(_) => {
@@ -477,11 +507,30 @@ pub trait WalletOnline: WalletOffline {
     ) -> Result<BdkTransaction, Error> {
         let tx = self.broadcast_tx(tx)?;
 
+        // a TX with foreign inputs (e.g. an on-chain swap) is only accepted by BDK once it knows
+        // the outputs they spend. The TX is on the network already, so failing to fetch them only
+        // delays its outputs until the next sync
+        if let Err(e) = self.insert_foreign_prev_txouts(&tx) {
+            warn!(
+                self.logger(),
+                "Could not fetch the outputs spent by the broadcast TX: {e}"
+            );
+        }
+
         // apply the broadcast TX into BDK directly so its outputs are immediately visible
         // (revealed change SPKs match without needing a wallet sync)
         let seen_at = now().unix_timestamp() as u64;
-        self.bdk_wallet_mut()
-            .apply_unconfirmed_txs([(tx.clone(), seen_at)]);
+        for event in self
+            .bdk_wallet_mut()
+            .apply_unconfirmed_txs_events([(tx.clone(), seen_at)])
+        {
+            if let bdk_wallet::WalletEvent::TxRejected { txid, reason, .. } = event {
+                warn!(
+                    self.logger(),
+                    "The wallet rejected the broadcast TX {txid}: {reason}"
+                );
+            }
+        }
         // the TX is on the network now and the enclosing transaction may still fail or take a
         // while to commit: keep a copy on disk so a crash cannot lose it
         self.flush_bdk_pending()?;
@@ -884,6 +933,13 @@ pub trait WalletOnline: WalletOffline {
         true
     }
 
+    /// Whether the outgoing operations of the wallet are shared with other wallets (e.g. multisig
+    /// cosigners), each ending them on its own, so that one may find the signed TX of an
+    /// operation it's ending already revoked on the sender proxy by another.
+    fn shares_operations(&self) -> bool {
+        false
+    }
+
     /// Whether the data of a handled incoming transfer can be deleted from the recipient proxy
     /// (`transfer.retrieved`), which is not the case when other wallets sharing the invoice (e.g.
     /// multisig cosigners) still need to download it.
@@ -1034,16 +1090,11 @@ pub trait WalletOnline: WalletOffline {
             // no sender proxy (all recipients out-of-band): nothing to clean
             return Ok(CleanAckOutcome::Revoked);
         };
-        transfer_ids.sort();
         let seed: [u8; 32] = seed.clone().try_into().map_err(|_| Error::Internal {
             details: s!("invalid operation secret key"),
         })?;
         let sk = ed25519_from_seed(&seed);
-        let digest = sha256_digest(transfer_ids.concat().as_bytes());
-        let sig = hex::encode(sign_ed25519(&sk, &digest));
-        let proxy_client = ProxyClient::new(&sender_proxy)?;
-        let res = proxy_client.clean_ack(&transfer_ids, &sig)?;
-        clean_ack_outcome(res.error)
+        clean_ack_signed(&ProxyClient::new(&sender_proxy)?, &transfer_ids, &sk)
     }
 
     fn try_fail_batch_transfer(
@@ -1084,7 +1135,12 @@ pub trait WalletOnline: WalletOffline {
             &[],
             true,
         ) {
-            Err(Error::MinFeeNotMet { txid: _ }) | Err(Error::MaxFeeExceeded { txid: _ }) => {
+            // our own broadcast of an outgoing TX was refused for its fee. An incoming TX may
+            // still be broadcast by others (released by the sender proxy, or carried by a
+            // donation's consignment): it's handled below, failing the transfer only once expired
+            Err(Error::MinFeeNotMet { txid: _ }) | Err(Error::MaxFeeExceeded { txid: _ })
+                if !batch_transfer.incoming =>
+            {
                 Ok(None)
             }
             // the sender proxy lost the operation or serves an invalid ACK signature: the
@@ -1811,6 +1867,11 @@ pub trait WalletOnline: WalletOffline {
 
     /// Decrypt the released signed TX, verify it, save it so it can be broadcast again until the
     /// broadcast deadline (v1.0-changes-spec.md 6.4) and broadcast it.
+    ///
+    /// With a broadcast deadline, a failed broadcast doesn't fail the refresh: the ACK released the
+    /// TX, which the sender may still broadcast, and `wait_confirmations` broadcasts it again until
+    /// the deadline, failing the transfer if it isn't confirmed by then. Without one, the error is
+    /// returned and the transfer can only be failed once expired (see `try_fail_batch_transfer`).
     fn broadcast_received_tx(
         &self,
         transfer: &DbTransfer,
@@ -1818,6 +1879,7 @@ pub trait WalletOnline: WalletOffline {
         signed_tx_hash: &str,
         sender_pubkey_hex: &str,
         recipient_seed: &[u8],
+        has_broadcast_deadline: bool,
     ) -> Result<(), Error> {
         let enc = general_purpose::STANDARD
             .decode(signed_tx_b64)
@@ -1834,8 +1896,17 @@ pub trait WalletOnline: WalletOffline {
                 details: e.to_string(),
             })?;
         atomic_write(&self.get_received_signed_tx_path(transfer), &tx_bytes)?;
-        self.broadcast_tx(tx)?;
-        Ok(())
+        match self.broadcast_tx(tx) {
+            Ok(_) => Ok(()),
+            Err(e) if has_broadcast_deadline => {
+                warn!(
+                    self.logger(),
+                    "Failed to broadcast the released TX, will retry until the broadcast deadline: {e}"
+                );
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Broadcast again the signed TX released to a recipient, if saved, e.g. after it was evicted
@@ -2179,6 +2250,27 @@ pub trait WalletOnline: WalletOffline {
         })
     }
 
+    // check that the assignment received is of the type requested by the invoice, which is a
+    // concrete one (not `Assignment::Any`), and that its amount satisfies the receive amount policy
+    // (a zero amount means any amount)
+    fn received_matches_requested(
+        requested: &Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
+        received: &Assignment,
+    ) -> bool {
+        if std::mem::discriminant(received) != std::mem::discriminant(requested) {
+            return false;
+        }
+        let Some(requested_amt) = requested.requested_amount() else {
+            return true;
+        };
+        match receive_amount_policy {
+            ReceiveAmountPolicy::Whatever => true,
+            ReceiveAmountPolicy::Exact => received.amount() == Some(requested_amt),
+            ReceiveAmountPolicy::AtLeast => received.amount().is_some_and(|a| a >= requested_amt),
+        }
+    }
+
     // extract the assignments in a single bundle that pay the recipient at `payment_seal`
     fn assignments_for_bundle(
         &self,
@@ -2458,13 +2550,15 @@ pub trait WalletOnline: WalletOffline {
 
                 // the shared deadline for broadcasting the TX, after which (plus a confirmation
                 // margin) the transfer is failed if the TX is not confirmed
+                let mut has_broadcast_deadline = false;
                 if let Some(grace) = retention_grace {
-                    updated_batch_transfer.broadcast_deadline =
-                        ActiveValue::Set(broadcast_deadline(
-                            res.expires_at.as_deref(),
-                            grace,
-                            batch_transfer.expiration,
-                        ));
+                    let deadline = broadcast_deadline(
+                        res.expires_at.as_deref(),
+                        grace,
+                        batch_transfer.expiration,
+                    );
+                    has_broadcast_deadline = deadline.is_some();
+                    updated_batch_transfer.broadcast_deadline = ActiveValue::Set(deadline);
                 }
 
                 match (res.signed_tx, res.signed_tx_hash, res.sender_pk) {
@@ -2476,6 +2570,7 @@ pub trait WalletOnline: WalletOffline {
                             &signed_tx_hash,
                             &sender_pubkey,
                             recipient_seed,
+                            has_broadcast_deadline,
                         )?;
                         updated_batch_transfer.status =
                             ActiveValue::Set(TransferStatus::WaitingConfirmations);
@@ -2696,6 +2791,7 @@ pub trait WalletOnline: WalletOffline {
             &mut updated_batch_transfer,
         )?;
         self.release_handled_transfer(
+            txn,
             &transfer,
             &proxy_url,
             &transfer_id,
@@ -2726,22 +2822,25 @@ pub trait WalletOnline: WalletOffline {
     }
 
     /// Decode and (if needed) decrypt the consignment downloaded from a recipient proxy to
-    /// `consignment_path`, returning whether it could be (a malformed payload counts as one that
+    /// `receive_dir`, returning whether it could be (a malformed payload counts as one that
     /// fails decryption or verification).
     fn decrypt_received_consignment(
         &self,
         consignment: &str,
         data: &ProxyReceiveData,
         recipient_seed: &[u8],
-        consignment_path: &Path,
+        receive_dir: &Path,
     ) -> Result<bool, Error> {
+        // prepare the receive directory before storing any payload or metadata, also on retries
+        create_dir_synced(receive_dir)?;
+        let consignment_path = Self::receive_consignment_path_in(receive_dir);
         match self.decrypt_blob_with_shared_key_to_file(
             consignment,
             data.recipient_encryption,
             recipient_seed,
             &data.sender_pubkey,
             &data.consignment_hash,
-            consignment_path,
+            &consignment_path,
         ) {
             Ok(()) => Ok(true),
             Err(e @ Error::IO { .. }) => Err(e),
@@ -2805,7 +2904,7 @@ pub trait WalletOnline: WalletOffline {
             &result.consignment,
             &data,
             &recipient_seed,
-            &self.get_receive_consignment_path(transfer),
+            &self.get_receive_dir(transfer),
         )? {
             let (proxy_url, transfer_id) = (data.proxy_url.clone(), data.transfer_id.clone());
             let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
@@ -2822,6 +2921,7 @@ pub trait WalletOnline: WalletOffline {
                 false,
             )?;
             self.release_handled_transfer(
+                txn,
                 transfer,
                 &proxy_url,
                 &transfer_id,
@@ -2841,6 +2941,7 @@ pub trait WalletOnline: WalletOffline {
     /// slot.
     fn release_handled_transfer(
         &self,
+        txn: &DbTxn,
         transfer: &DbTransfer,
         proxy_url: &str,
         transfer_id: &str,
@@ -2854,36 +2955,47 @@ pub trait WalletOnline: WalletOffline {
             return;
         }
         let delete = transfer.invoice_idx.is_some() && updated.status == TransferStatus::Failed;
-        self.release_transfer_data(proxy_url, transfer_id, recipient_seed, delete);
+        self.release_transfer_data_on_commit(txn, proxy_url, transfer_id, recipient_seed, delete);
     }
 
-    /// Whether the payment to a receive made by the TX with `txid` (at `vout` for a witness
-    /// receive) has already been received by another (not failed) incoming transfer.
-    fn payment_already_received(
+    /// The payments (see `find_payments`) to `transfer` that no transfer other than `except` has
+    /// received yet, and whether any was left out as received. A payer spending the change of an
+    /// earlier payment to a reusable blind invoice carries it, to the same seal, in the
+    /// consignment history.
+    fn new_payments<'c>(
         &self,
         txn: &DbTxn,
+        consignment: &'c RgbTransfer,
+        matcher: &ReceiveMatcher,
         transfer: &DbTransfer,
-        txid: &str,
-        vout: Option<u32>,
-    ) -> Result<bool, Error> {
-        let asset_transfers = txn.iter_asset_transfers()?;
-        let batch_transfers = txn.iter_batch_transfers()?;
-        Ok(txn.iter_transfers()?.iter().any(|other| {
-            if other.idx == transfer.idx || other.recipient_id != transfer.recipient_id {
-                return false;
-            }
-            let (_, other_batch) = other.related_transfers(&asset_transfers, &batch_transfers);
-            if !other_batch.incoming
-                || other_batch.failed()
-                || other_batch.txid.as_deref() != Some(txid)
-            {
-                return false;
-            }
-            match other.recipient_type {
-                Some(RecipientTypeFull::Witness { vout: other_vout }) => other_vout == vout,
-                _ => true,
-            }
-        }))
+        except: Option<i32>,
+    ) -> Result<(Vec<ConsignmentPayment<'c>>, bool), Error> {
+        let spent = Self::known_spent_opouts(consignment);
+        let payments: Vec<_> = self.find_payments(consignment, matcher, &spent).collect();
+        if payments.is_empty() {
+            return Ok((payments, false));
+        }
+        let recipient_id = transfer
+            .recipient_id
+            .as_deref()
+            .expect("transfer should have a recipient ID");
+        let received: Vec<_> = txn
+            .get_incoming_transfers_by_recipient_id(recipient_id)?
+            .into_iter()
+            .filter(|(t, b)| Some(t.idx) != except && !b.failed())
+            .collect();
+        let (already, payments): (Vec<_>, Vec<_>) = payments.into_iter().partition(|p| {
+            let txid = p.bundle.witness_id().to_string();
+            let vout = p.payment_seal.vout();
+            received.iter().any(|(t, b)| {
+                b.txid.as_deref() == Some(txid.as_str())
+                    && match t.recipient_type {
+                        Some(RecipientTypeFull::Witness { vout: t_vout }) => t_vout == vout,
+                        _ => true,
+                    }
+            })
+        });
+        Ok((payments, !already.is_empty()))
     }
 
     /// Discover the transfers to the reusable invoices that can still receive them (see
@@ -2966,7 +3078,8 @@ pub trait WalletOnline: WalletOffline {
                 };
                 for (transfer_id, state) in listed {
                     if failed.contains(&transfer_id) {
-                        self.release_transfer_data(
+                        self.release_transfer_data_on_commit(
+                            txn,
                             &te.endpoint,
                             &transfer_id,
                             &recipient_seed,
@@ -2992,7 +3105,8 @@ pub trait WalletOnline: WalletOffline {
                             self.logger(),
                             "Deleting transfer {transfer_id}, which doesn't match its sender pubkey"
                         );
-                        self.release_transfer_data(
+                        Self::release_transfer_data(
+                            self.logger(),
                             &te.endpoint,
                             &transfer_id,
                             &recipient_seed,
@@ -3013,13 +3127,14 @@ pub trait WalletOnline: WalletOffline {
                             .join(self.invoice_transfer_receive_dir(&recipient_id, &transfer_id))
                     };
                     let checked = self.check_discovered_transfer(
+                        txn,
                         first,
                         &invoice,
                         &te.endpoint,
                         &transfer_id,
                         &result,
                         &recipient_seed,
-                        &Self::receive_consignment_path_in(&receive_dir),
+                        &receive_dir,
                     );
                     // a transfer that can't be saved is discovered again on a later refresh
                     let saved = checked.and_then(|data| {
@@ -3076,7 +3191,8 @@ pub trait WalletOnline: WalletOffline {
                             {
                                 warn!(self.logger(), "Failed to post NACK: {e}");
                             }
-                            self.release_transfer_data(
+                            Self::release_transfer_data(
+                                self.logger(),
                                 &te.endpoint,
                                 &transfer_id,
                                 &recipient_seed,
@@ -3142,6 +3258,7 @@ pub trait WalletOnline: WalletOffline {
         let transfer_idx = txn.set_transfer(DbTransferActMod {
             asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
             requested_assignment: ActiveValue::Set(first.requested_assignment.clone()),
+            receive_amount_policy: ActiveValue::Set(first.receive_amount_policy),
             recipient_id: ActiveValue::Set(Some(recipient_id.clone())),
             recipient_type: ActiveValue::Set(Some(recipient_type)),
             invoice_string: ActiveValue::Set(first.invoice_string.clone()),
@@ -3195,25 +3312,27 @@ pub trait WalletOnline: WalletOffline {
     }
 
     /// Check a transfer discovered for a reusable invoice before it gets a local one (see
-    /// [`Self::discover_invoice_transfers`]), decrypting its consignment to `consignment_path`,
+    /// [`Self::discover_invoice_transfers`]), decrypting its consignment into `receive_dir`,
     /// returning its data if it passes.
     ///
     /// Its consignment must be decrypted and verified and pay `first` (the transfer created along
-    /// with the invoice) at a single destination, with the seal blinding derived from the keys of
-    /// both parties, an asset of a schema the wallet supports and of the invoice asset, if any.
+    /// with the invoice) at a single destination not received yet (so a copy of a received
+    /// transfer is refused), with the seal blinding derived from the keys of both parties, an
+    /// asset of a schema the wallet supports and of the invoice asset, if any.
     /// Only what the consignment shows is looked at, without validating it (which is done once
     /// it's processed by [`Self::wait_consignment`]): this is meant to drop, leaving nothing
     /// behind, what can't be paying the invoice (e.g. spam).
     #[allow(clippy::too_many_arguments)]
     fn check_discovered_transfer(
         &self,
+        txn: &DbTxn,
         first: &DbTransfer,
         invoice: &DbInvoice,
         proxy_url: &str,
         transfer_id: &str,
         result: &GetConsignmentResponse,
         recipient_seed: &[u8],
-        consignment_path: &Path,
+        receive_dir: &Path,
     ) -> Result<Option<ProxyReceiveData>, Error> {
         let Ok(data) = self.proxy_receive_data(
             first,
@@ -3228,11 +3347,12 @@ pub trait WalletOnline: WalletOffline {
             &result.consignment,
             &data,
             recipient_seed,
-            consignment_path,
+            receive_dir,
         )? {
             return Ok(None);
         }
-        let consignment = match RgbTransfer::load_file(consignment_path) {
+        let consignment_path = Self::receive_consignment_path_in(receive_dir);
+        let consignment = match RgbTransfer::load_file(&consignment_path) {
             Ok(c) => c,
             Err(e) => {
                 error!(self.logger(), "Failed to load consignment file: {e}");
@@ -3266,8 +3386,8 @@ pub trait WalletOnline: WalletOffline {
             return Ok(None);
         };
         let matcher = first.receive_matcher(Some(blinding))?;
-        let spent = Self::known_spent_opouts(&consignment);
-        if self.find_payments(&consignment, &matcher, &spent).count() != 1 {
+        let (payments, _) = self.new_payments(txn, &consignment, &matcher, first, None)?;
+        if payments.len() != 1 {
             error!(
                 self.logger(),
                 "Consignment doesn't pay the invoice at a single destination"
@@ -3464,12 +3584,31 @@ pub trait WalletOnline: WalletOffline {
         self::transfer_id(invoice_id, &result.sender_pk) == transfer_id
     }
 
+    /// Run [`Self::release_transfer_data`] once `txn` commits: if the refresh is rolled back, the
+    /// wallet may still need the proxy data to retry handling the transfer.
+    fn release_transfer_data_on_commit(
+        &self,
+        txn: &DbTxn,
+        proxy_url: &str,
+        transfer_id: &str,
+        recipient_seed: &[u8],
+        delete: bool,
+    ) {
+        let proxy_url = proxy_url.to_string();
+        let transfer_id = transfer_id.to_string();
+        let recipient_seed = recipient_seed.to_vec();
+        let logger = self.logger().clone();
+        txn.on_commit(move || {
+            Self::release_transfer_data(&logger, &proxy_url, &transfer_id, &recipient_seed, delete);
+        });
+    }
+
     /// Let the recipient proxy delete the data of a transfer that has been handled
     /// (`transfer.retrieved`), also freeing its invoice quota slot if `delete` is set
     /// (`transfer.delete`). Failures are only logged, as the proxy deletes the data anyway once the
     /// invoice expires.
     fn release_transfer_data(
-        &self,
+        logger: &Logger,
         proxy_url: &str,
         transfer_id: &str,
         recipient_seed: &[u8],
@@ -3480,7 +3619,7 @@ pub trait WalletOnline: WalletOffline {
         };
         #[cfg(test)]
         if delete && mock_transfer_delete_fail() {
-            warn!(self.logger(), "Failed to release the transfer data: mocked");
+            warn!(logger, "Failed to release the transfer data: mocked");
             return;
         }
         let sk = ed25519_from_seed(&seed);
@@ -3499,11 +3638,8 @@ pub trait WalletOnline: WalletOffline {
         });
         match res {
             Ok(r) if r.error.is_none() => {}
-            Ok(r) => warn!(
-                self.logger(),
-                "Failed to release the transfer data: {:?}", r.error
-            ),
-            Err(e) => warn!(self.logger(), "Failed to release the transfer data: {e}"),
+            Ok(r) => warn!(logger, "Failed to release the transfer data: {:?}", r.error),
+            Err(e) => warn!(logger, "Failed to release the transfer data: {e}"),
         }
     }
 
@@ -3589,27 +3725,6 @@ pub trait WalletOnline: WalletOffline {
         }
 
         Ok(valid_consignment)
-    }
-
-    /// Whether a received mint pays what the invoice requests, if it requests anything: the lock
-    /// on the external chain has to match the amount minted, so a mint of another amount than the
-    /// agreed one is refused before the lock is made.
-    ///
-    /// A mint only pays a fungible amount, so an invoice requesting any other assignment (e.g. a
-    /// right) can't be paid by one.
-    fn mint_pays_requested(transfer: &DbTransfer, receiving: &HashMap<Opout, Assignment>) -> bool {
-        match transfer.requested_assignment {
-            // an invoice asking for a specific amount has to be paid exactly that
-            Some(Assignment::Fungible(requested)) if requested > 0 => {
-                receiving.values().map(|a| a.main_amount()).sum::<u64>() == requested
-            }
-            // one asking for the fungible state with no amount (`Fungible(0)`), or for no state at
-            // all (`Any`), is paid by any amount, as is a transfer that requested nothing (an
-            // issuance, which never receives a mint)
-            Some(Assignment::Fungible(_) | Assignment::Any) | None => true,
-            // a mint pays neither a right nor a non-fungible allocation
-            Some(_) => false,
-        }
     }
 
     fn save_received_mint(
@@ -3779,6 +3894,25 @@ pub trait WalletOnline: WalletOffline {
             }
         }
 
+        // the blinded UTXO is gone, or marked as not existing, if the TX creating it was replaced
+        // before confirming. One not existing for another reason (e.g. not synced yet by this
+        // cosigner of a multisig wallet) is fine: its TX is not one the BDK wallet dropped
+        let blinded_utxo_idx = match transfer.recipient_type {
+            Some(RecipientTypeFull::Blind { ref unblinded_utxo }) => {
+                match txn.get_txo(unblinded_utxo)? {
+                    Some(txo) if txo.exists || !self.bdk_dropped_tx(&txo.txid) => Some(txo.idx),
+                    _ => {
+                        warn!(
+                            self.logger(),
+                            "The blinded UTXO {unblinded_utxo} does not exist anymore"
+                        );
+                        refuse!();
+                    }
+                }
+            }
+            _ => None,
+        };
+
         // identify what pays this recipient (with the proxy exchange, the seal blinding derived
         // from the keys of both parties), to locate the payment once the consignment is validated
         let blinding = match &mode {
@@ -3818,10 +3952,15 @@ pub trait WalletOnline: WalletOffline {
             };
 
         // locate the payment to us, now that the consignment structure has been validated
-        let spent = Self::known_spent_opouts(&consignment);
-        let mut payments: Vec<_> = self.find_payments(&consignment, &matcher, &spent).collect();
+        let (mut payments, any_received) =
+            self.new_payments(txn, &consignment, &matcher, transfer, Some(transfer.idx))?;
         if payments.len() != 1 {
-            if payments.is_empty() {
+            if payments.is_empty() && any_received {
+                error!(
+                    self.logger(),
+                    "The payment has already been received by another transfer"
+                );
+            } else if payments.is_empty() {
                 error!(
                     self.logger(),
                     "Cannot find any unspent assignment paying this recipient"
@@ -3845,18 +3984,6 @@ pub trait WalletOnline: WalletOffline {
         let witness_id = paying_bundle.witness_id();
         let txid = witness_id.to_string();
 
-        // an output paying an invoice that receives more than once (or an address shared by
-        // several invoices) can only be credited to a single transfer, lest the same allocation
-        // would be credited twice (e.g. a sender posting a copy of a transfer with a different
-        // key)
-        if self.payment_already_received(txn, transfer, &txid, vout)? {
-            error!(
-                self.logger(),
-                "The payment has already been received by another transfer"
-            );
-            refuse!();
-        }
-
         // an invoice is paid by a single allocation: a sender never needs more, as amounts can
         // always be merged, while each extra allocation weighs on the receiving UTXO (spending it
         // moves all of its allocations, which a bundle limits)
@@ -3872,20 +3999,60 @@ pub trait WalletOnline: WalletOffline {
             refuse!();
         }
 
+        // the mint paying this recipient, if any
+        let paying_opid = paying_mint_opid(
+            asset_schema,
+            paying_bundle,
+            receiving.keys().map(|opout| opout.op),
+        );
+
+        // what is received has to be of the type the invoice requests, if it requests one, and
+        // satisfy its receive amount policy. A mint has to pay exactly the requested amount,
+        // regardless of the policy, as the lock made by the recipient has to match the amount
+        // minted. A donation is accepted without these checks, as the sender has broadcast it
+        // already: refusing it wouldn't stop it, it would only leave the allocations it pays
+        // untracked
+        let receive_amount_policy = if paying_opid.is_some() {
+            Some(ReceiveAmountPolicy::Exact)
+        } else if Self::donation_signed_tx(&paying_bundle.tx).is_some() {
+            None
+        } else {
+            Some(
+                transfer
+                    .receive_amount_policy
+                    .unwrap_or(ReceiveAmountPolicy::Whatever),
+            )
+        };
+        if let Some(receive_amount_policy) = receive_amount_policy
+            && let Some(requested) = transfer
+            .requested_assignment
+            .as_ref()
+            .filter(|a| **a != Assignment::Any)
+            // a single allocation pays the invoice (only tests may let more than one through)
+            && !receiving.values().next().is_some_and(|received| {
+                Self::received_matches_requested(requested, receive_amount_policy, received)
+            })
+        {
+            error!(
+                self.logger(),
+                "Received assignments {:?} don't match the requested one {:?} with policy {:?}",
+                receiving.values(),
+                transfer.requested_assignment,
+                receive_amount_policy,
+            );
+            refuse!();
+        }
+
         // the mint paying this recipient, if any, is refused before it's checked, so that no lock
         // is made for it (see get_received_mint): by a wallet that doesn't accept mints; when
         // exchanged out-of-band, as mints are only sent through proxies (see mint_begin) and an
         // out-of-band receive is processed only when its consignment is provided, so nothing would
         // end the wait for the lock; unless the recipient receives the whole amount minted, which
         // the lock has to match, as otherwise the recipient making the lock would also pay for
-        // allocations it doesn't receive (e.g. kept by the minter); unless it pays the amount the
-        // invoice requests
+        // allocations it doesn't receive (e.g. kept by the minter). That it pays the amount the
+        // invoice requests is checked above, with the receive amount policy
         let mut paying_claim = None;
-        if let Some(paying_opid) = paying_mint_opid(
-            asset_schema,
-            paying_bundle,
-            receiving.keys().map(|opout| opout.op),
-        ) {
+        if let Some(paying_opid) = paying_opid {
             if !self.accepts_received_mints() {
                 error!(
                     self.logger(),
@@ -3913,13 +4080,6 @@ pub trait WalletOnline: WalletOffline {
                 error!(
                     self.logger(),
                     "Mint of {minted:?} pays this recipient {received} from it, refusing it"
-                );
-                refuse!();
-            }
-            if !Self::mint_pays_requested(transfer, &receiving) {
-                error!(
-                    self.logger(),
-                    "Mint pays this recipient {received}, not the amount its invoice requests"
                 );
                 refuse!();
             }
@@ -4304,8 +4464,8 @@ pub trait WalletOnline: WalletOffline {
         updated_batch_transfer.txid = ActiveValue::Set(Some(txid.clone()));
 
         let utxo_idx = match transfer.recipient_type {
-            Some(RecipientTypeFull::Blind { ref unblinded_utxo }) => {
-                txn.get_txo(unblinded_utxo)?.expect("utxo must exist").idx
+            Some(RecipientTypeFull::Blind { .. }) => {
+                blinded_utxo_idx.expect("checked for blind receives")
             }
             Some(RecipientTypeFull::Witness { .. }) => {
                 let mut updated_transfer: DbTransferActMod = transfer.clone().into();
@@ -4471,6 +4631,7 @@ pub trait WalletOnline: WalletOffline {
 
             // copy the provided consignment to the canonical receive path, so later refresh stages
             // (safe height, confirmations) find it where they expect it
+            create_dir_synced(&self.get_receive_dir(&transfer))?;
             let consignment_path = self.get_receive_consignment_path(&transfer);
             atomic_write_with(&consignment_path, |tmp| {
                 fs::copy(consignment_path_in, tmp)?;
@@ -4717,7 +4878,7 @@ pub trait WalletOnline: WalletOffline {
                 }
                 let tte_data = txn.get_transfer_transport_endpoints_data(transfer.idx)?;
                 // a transfer with no transport endpoints at all has nothing to poll; recipients that
-                // never responded on the proxy are filtered out below by the missing ACK/signature
+                // never responded on the proxy are filtered out below by the missing ACK
                 if tte_data.is_empty() {
                     continue;
                 }
@@ -4737,9 +4898,7 @@ pub trait WalletOnline: WalletOffline {
                 debug!(self.logger(), "Transfer ID: {transfer_id}");
                 // a transfer absent from the response has not been responded to yet (its ACK/NACK
                 // data was already fetched in bulk above)
-                let ack = ack_data.acks.get(&transfer_id).copied();
-                let sig = ack_data.signatures.get(&transfer_id).cloned();
-                let (Some(ack), Some(sig_hex)) = (ack, sig) else {
+                let Some(ack) = ack_data.acks.get(&transfer_id).copied() else {
                     continue;
                 };
 
@@ -4759,9 +4918,16 @@ pub trait WalletOnline: WalletOffline {
                             details: s!("missing consignment hash"),
                         })?;
                 let digest = Self::ack_digest(&transfer_id, ack, &consignment_hash);
-                let sig_bytes =
-                    hex::decode(&sig_hex).map_err(|_| Error::InvalidContentSignature)?;
-                if !verify_ed25519(&vk, &digest, &sig_bytes) {
+                // an ACK/NACK must come with the recipient's signature: a missing or malformed one
+                // is handled like one that doesn't verify
+                let sig_bytes = ack_data
+                    .signatures
+                    .as_ref()
+                    .and_then(|signatures| signatures.get(&transfer_id))
+                    .and_then(|sig_hex| sig_hex.as_deref())
+                    .and_then(|sig_hex| hex::decode(sig_hex).ok())
+                    .filter(|sig_bytes| verify_ed25519(&vk, &digest, sig_bytes));
+                let Some(sig_bytes) = sig_bytes else {
                     // the proxy served an ACK the recipient never signed, so it is corrupt or
                     // forging ACKs and nothing it says can be trusted. The batch cannot be failed
                     // right away either, as the proxy may have released the TX and ack.clean would
@@ -4776,7 +4942,7 @@ pub trait WalletOnline: WalletOffline {
                             Error::InvalidContentSignature,
                         )
                         .map(Some);
-                }
+                };
 
                 let mut updated_transfer: DbTransferActMod = transfer.clone().into();
                 updated_transfer.ack = ActiveValue::Set(Some(ack));
@@ -4955,15 +5121,19 @@ pub trait WalletOnline: WalletOffline {
         recipient_id: String,
     ) -> Result<Option<OperationResult>, Error> {
         let db_data = txn.get_db_data(false)?;
-
-        // recipient IDs can be shared by multiple transfers under address reuse: error out when
-        // more than one pending outgoing transfer matches, as the ACK target cannot be identified
-        let mut candidates = vec![];
+        let mut found = false;
+        let mut outgoing = false;
+        let mut pending = false;
+        let mut candidate = None;
+        // a recipient ID can be shared by several transfers (a send to self, a retry after a
+        // failed send, a reused invoice): consider all of them and record the ACK only if exactly
+        // one pending send can take it
         for transfer in db_data
             .transfers
             .iter()
             .filter(|t| t.recipient_id.as_deref() == Some(recipient_id.as_str()))
         {
+            found = true;
             let asset_transfer = db_data
                 .asset_transfers
                 .iter()
@@ -4973,57 +5143,48 @@ pub trait WalletOnline: WalletOffline {
                 .batch_transfers
                 .iter()
                 .find(|bt| bt.idx == asset_transfer.batch_transfer_idx)
-                .cloned()
                 .expect("asset transfer should have a batch transfer");
-            candidates.push((transfer.clone(), batch_transfer));
+            if batch_transfer.incoming {
+                continue;
+            }
+            outgoing = true;
+            if batch_transfer.status != TransferStatus::WaitingCounterparty {
+                continue;
+            }
+            pending = true;
+            // a RECIPIENT-facing proxy endpoint means the consignment/ACK are exchanged
+            // automatically (via refresh); the sender's own SenderProxy endpoint (v1.0, for ACK
+            // retrieval) doesn't make the recipient automated, so it must not block an
+            // out-of-band ACK
+            let tte_data = txn.get_transfer_transport_endpoints_data(transfer.idx)?;
+            if tte_data
+                .iter()
+                .any(|(tte, _)| tte.kind == TransportEndpointKind::RecipientProxy)
+            {
+                continue;
+            }
+            // the ACK can't tell which of the sends it's for: recording it for the wrong one would
+            // let it be broadcast without the recipient having ACKed it
+            if candidate.is_some() {
+                return Err(Error::CannotProvideOutOfBandAck {
+                    details: s!("recipient ID matches several pending sends"),
+                });
+            }
+            candidate = Some((transfer.clone(), batch_transfer.clone()));
         }
-        if candidates.is_empty() {
-            return Err(Error::CannotProvideOutOfBandAck {
-                details: s!("no transfer found for the provided recipient ID"),
-            });
-        }
-        let pending: Vec<usize> = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, bt))| !bt.incoming && bt.status == TransferStatus::WaitingCounterparty)
-            .map(|(i, _)| i)
-            .collect();
-        if pending.len() > 1 {
-            return Err(Error::CannotProvideOutOfBandAck {
-                details: format!(
-                    "ambiguous recipient {recipient_id}: multiple pending transfers share this \
-                     recipient ID (address reuse), cannot disambiguate out-of-band"
-                ),
-            });
-        }
-        let (transfer, batch_transfer) =
-            candidates.swap_remove(pending.first().copied().unwrap_or(0));
-
-        // check if the transfer can receive an out-of-band ACK
-        if batch_transfer.incoming {
-            return Err(Error::CannotProvideOutOfBandAck {
-                details: s!("only outgoing transfers can be ACKed"),
-            });
-        }
-        if batch_transfer.status != TransferStatus::WaitingCounterparty {
-            return Err(Error::CannotProvideOutOfBandAck {
-                details: s!("only WaitingCounterparty transfers can be ACKed"),
-            });
-        }
-        // a RECIPIENT-facing proxy endpoint means the consignment/ACK are exchanged automatically
-        // (via refresh); the sender's own SenderProxy endpoint (v1.0, for ACK retrieval) doesn't
-        // make the recipient automated, so it must not block an out-of-band ACK
-        let tte_data = txn.get_transfer_transport_endpoints_data(transfer.idx)?;
-        if tte_data
-            .iter()
-            .any(|(tte, _)| tte.kind == TransportEndpointKind::RecipientProxy)
-        {
-            return Err(Error::CannotProvideOutOfBandAck {
-                details: s!(
-                    "recipient uses an automated transport; use refresh() to complete it instead"
-                ),
-            });
-        }
+        let (transfer, batch_transfer) = candidate.ok_or_else(|| Error::CannotProvideOutOfBandAck {
+            // report the most specific reason among the matching transfers, so that an incoming
+            // or past one doesn't hide a send that can't take the ACK for another reason
+            details: if !found {
+                s!("no transfer found for the provided recipient ID")
+            } else if !outgoing {
+                s!("only outgoing transfers can be ACKed")
+            } else if !pending {
+                s!("only WaitingCounterparty transfers can be ACKed")
+            } else {
+                s!("recipient uses an automated transport; use refresh() to complete it instead")
+            },
+        })?;
 
         // record the out-of-band ACK (if not there already)
         if transfer.ack != Some(true) {
@@ -5470,6 +5631,7 @@ pub trait WalletOnline: WalletOffline {
                     &signed_tx_hash,
                     &sender_pubkey,
                     &recipient_seed,
+                    batch_transfer.broadcast_deadline.is_some() || deadline_changed,
                 )?;
                 updated_batch_transfer.status =
                     ActiveValue::Set(TransferStatus::WaitingConfirmations);
@@ -6454,7 +6616,7 @@ pub trait WalletOnline: WalletOffline {
         let fascia = psbt.rgb_commit().map_err(InternalError::from)?;
         strip_rgb_data(psbt);
         check_psbt_parsable(psbt)?;
-        fs::create_dir_all(&transfer_dir)?;
+        create_dir_synced(&transfer_dir)?;
         write_fascia(&transfer_dir.join(FASCIA_FILE), &fascia)?;
 
         let witness_txid = psbt.get_txid();
@@ -6567,6 +6729,10 @@ pub trait WalletOnline: WalletOffline {
         )))
     }
 
+    /// Post the consignment and media of an asset transfer to each recipient's proxy.
+    ///
+    /// `maybe_delivered` is set once a consignment may have been stored by a recipient proxy
+    /// (see [`post_consignment_with_pow`](Self::post_consignment_with_pow)).
     #[allow(clippy::too_many_arguments)]
     fn post_transfer_data(
         &self,
@@ -6578,6 +6744,7 @@ pub trait WalletOnline: WalletOffline {
         sender_transport_endpoint: Option<&str>,
         consignment_hash: &str,
         batch: bool,
+        maybe_delivered: &mut bool,
     ) -> Result<(), Error> {
         let consignment_path = self.get_send_consignment_path_impl(&asset_transfer_dir);
         // media are identified per transfer by media_id, signing and encryption are deterministic,
@@ -6680,7 +6847,12 @@ pub trait WalletOnline: WalletOffline {
                     }
                 }
 
-                match self.post_consignment_with_pow(&proxy_client, &consignment_data, post_path)? {
+                match self.post_consignment_with_pow(
+                    &proxy_client,
+                    &consignment_data,
+                    post_path,
+                    maybe_delivered,
+                )? {
                     Ok(()) => {}
                     // the transfer cannot be created on this transport endpoint
                     Err(
@@ -6752,11 +6924,17 @@ pub trait WalletOnline: WalletOffline {
     ///
     /// The outer result is for errors that should stop the operation, the inner one for errors
     /// specific to the proxy, which allow trying another transport endpoint.
+    ///
+    /// `maybe_delivered` is set if the proxy may have stored the consignment, i.e. it may have
+    /// received the post, whatever it answered: the recipient chooses its proxy, so an error
+    /// answering the post (a refusal included) doesn't prove the consignment was not stored. It's
+    /// left untouched only when the proxy could not be connected to.
     fn post_consignment_with_pow(
         &self,
         proxy_client: &ProxyClient,
         data: &PostConsignmentData,
         consignment_path: &Path,
+        maybe_delivered: &mut bool,
     ) -> Result<Result<(), Error>, Error> {
         const MAX_POW_ATTEMPTS: u8 = 3;
         let mut difficulty = 0;
@@ -6768,6 +6946,7 @@ pub trait WalletOnline: WalletOffline {
                 consignment_path,
                 &pow_timestamp,
                 &pow_nonce,
+                maybe_delivered,
             )?;
             debug!(self.logger(), "Consignment POST response: {:?}", res);
             let Some(err) = res.error else {
@@ -7656,6 +7835,7 @@ pub trait WalletOnline: WalletOffline {
             .to_string();
         let new_transfer_dir = self.get_transfer_dir(&txid);
         fs::rename(transfer_dir, &new_transfer_dir)?;
+        sync_dir(self.get_transfers_dir())?;
 
         // persist the unsigned PSBT
         atomic_write(
@@ -7729,6 +7909,23 @@ pub trait WalletOnline: WalletOffline {
     ) -> Result<BeginOperationData, Error> {
         if recipient_map.is_empty() || recipient_map.values().any(|v| v.is_empty()) {
             return Err(Error::InvalidRecipientMap);
+        }
+        // the sender proxy releases the signed TX once every recipient registered on it has ACKed,
+        // and the out-of-band recipients are not registered there, so in a batch mixing the two
+        // a proxy recipient could broadcast the TX before the out-of-band ones have ACKed. A
+        // donation waits for no ACK, so it's not affected.
+        // TEMPORARY: mixed batches are refused to allow releasing soon, until the release of the
+        // TX can be made to wait for the out-of-band ACKs as well
+        let uses_out_of_band = |r: &Recipient| r.transport_endpoints.is_empty();
+        if !donation
+            && recipient_map.values().flatten().any(uses_out_of_band)
+            && !recipient_map.values().flatten().all(uses_out_of_band)
+        {
+            return Err(Error::InvalidTransportEndpoints {
+                details: s!(
+                    "proxy and out-of-band recipients cannot be mixed in the same transfer"
+                ),
+            });
         }
         if let Some(expiration_timestamp) = expiration_timestamp {
             check_operation_expiration(expiration_timestamp)?;
@@ -7990,6 +8187,27 @@ pub trait WalletOnline: WalletOffline {
             return Err(Error::WrongOperation { txid });
         }
 
+        // a send cancelled at an earlier attempt to end it (its signed TX was revoked on the
+        // sender proxy after a post error) can no longer complete. The wallet keeps track of
+        // that, as the sender proxy doesn't always tell: once the operation has expired it only
+        // reports the expiration
+        //
+        // the mark may be missing: the wallet crashed or failed to write it after the
+        // revocation, or was restored from a backup made before that. The sender proxy then
+        // still tells about the revoked signed TX (see below), but only until the operation
+        // expires: past that the send is saved as if it could complete, for the refresh to fail
+        // it
+        // TODO: replace with the operation journal (RGB-Tools/rgb-lib#128)
+        let send_cancelled_file = transfer_dir.join(SEND_CANCELLED_FILE);
+        if send_cancelled_file.exists() {
+            return Err(Error::SendCancelled);
+        }
+        let mark_send_cancelled = |details: &str| {
+            if let Err(e) = atomic_write(&send_cancelled_file, details.as_bytes()) {
+                warn!(self.logger(), "Cannot mark the send as cancelled: {e}");
+            }
+        };
+
         // extract the signed transaction (needed for its hash and, for donations, to embed it)
         let tx = signed_psbt
             .clone()
@@ -8048,6 +8266,12 @@ pub trait WalletOnline: WalletOffline {
         // whether the operation was registered earlier and has expired since, so there is nothing
         // left to post
         let mut operation_expired = false;
+        // the sender proxy and the transfer IDs of the operation once registered there, from
+        // when a recipient getting its consignment can obtain the signed TX
+        let mut registration = None;
+        // whether the sender proxy knew the operation already, i.e. it was registered by an
+        // earlier attempt to end the send, which may have posted its consignments
+        let mut registered_earlier = false;
         if !info_contents.donation && has_proxy_recipients {
             let mut transfer_data: HashMap<String, AckTransferData> = HashMap::new();
             for (asset_id, info_asset) in &info_contents.transfers {
@@ -8112,15 +8336,27 @@ pub trait WalletOnline: WalletOffline {
             )?;
             if let Some(err) = res.error {
                 match map_proxy_error(err) {
-                    // a prior ACK clean (e.g. by another multisig cosigner) nulled the signed TX
-                    // for this operation; a cosigner now completing it tries to re-supply the
-                    // signed TX, which is expected and should be ignored
+                    // the signed TX of the operation was revoked (ACK clean) and is supplied again
+                    // here, which the sender proxy refuses. This is not a real conflict: signed_tx
+                    // is deterministic (given the same tx bytes and keys) and every other field
+                    // still matches what's registered
                     //
-                    // signed_tx is deterministic (given the same tx bytes and keys) and every other
-                    // field still matches what's registered, meaning this error can only happen in
-                    // the described case (nulled) and is not a real conflict, so continue posting
-                    // the consignment(s) and updating local state
-                    Error::SignedTxCleared => {}
+                    // in a wallet sharing its operations another wallet (e.g. a multisig
+                    // cosigner) revoked it, while this one still has the operation to complete.
+                    // These wallets don't revoke it after a post error, so that's the other
+                    // wallet deliberately failing the transfer (fail_transfers), which is
+                    // expected: this one goes on posting the consignment(s) and updating its
+                    // local state
+                    Error::SignedTxCleared if self.shares_operations() => {}
+                    // a wallet not sharing its operations revoked it itself, after a post error
+                    // at an earlier attempt to end the send, which returned that error: the
+                    // operation can no longer complete, so it's not saved as if it could and the
+                    // caller is told that the send was cancelled. That attempt didn't get to
+                    // mark the send as cancelled, or the mark has been lost since
+                    e @ Error::SignedTxCleared => {
+                        mark_send_cancelled(&e.to_string());
+                        return Err(Error::SendCancelled);
+                    }
                     // the operation has expired: if it was registered earlier (by this wallet
                     // before a crash, or by another multisig cosigner) only the local state is
                     // left to update, from which the refresh settles or fails the operation,
@@ -8134,48 +8370,126 @@ pub trait WalletOnline: WalletOffline {
                     }
                     e => return Err(e),
                 }
+            } else {
+                // the sender proxy tells whether it has just registered the operation
+                registered_earlier = res.result != Some(true);
             }
+            registration = Some((proxy_client, transfer_ids));
         }
 
         // an expired operation can no longer progress, so its consignments are not posted
         if !operation_expired {
-            let mut medias = None;
-            let mut tokens = None;
-            let mut token_medias = None;
-            for (asset_id, info_contents_asset) in info_contents.transfers.iter_mut() {
-                let asset = txn.get_asset(asset_id.clone())?.unwrap();
-                let token = match asset.schema {
-                    AssetSchema::Uda => {
-                        if medias.clone().is_none() {
-                            medias = Some(txn.iter_media()?);
-                            tokens = Some(txn.iter_tokens()?);
-                            token_medias = Some(txn.iter_token_medias()?);
+            // whether a recipient may have its consignment. An earlier attempt to end the send
+            // may have posted it (e.g. the wallet crashed before saving the operation), which is
+            // not considered for a wallet sharing its operations, as such an operation is
+            // registered by whichever wallet ends it first and ended again until that succeeds
+            let mut maybe_delivered = registered_earlier && !self.shares_operations();
+            let mut post_all = || -> Result<(), Error> {
+                let mut medias = None;
+                let mut tokens = None;
+                let mut token_medias = None;
+                for (asset_id, info_contents_asset) in info_contents.transfers.iter_mut() {
+                    let asset = txn.get_asset(asset_id.clone())?.unwrap();
+                    let token = match asset.schema {
+                        AssetSchema::Uda => {
+                            if medias.clone().is_none() {
+                                medias = Some(txn.iter_media()?);
+                                tokens = Some(txn.iter_tokens()?);
+                                token_medias = Some(txn.iter_token_medias()?);
+                            }
+                            self.get_asset_token(
+                                asset.idx,
+                                medias.as_ref().unwrap(),
+                                tokens.as_ref().unwrap(),
+                                token_medias.as_ref().unwrap(),
+                            )
                         }
-                        self.get_asset_token(
-                            asset.idx,
-                            medias.as_ref().unwrap(),
-                            tokens.as_ref().unwrap(),
-                            token_medias.as_ref().unwrap(),
-                        )
-                    }
-                    AssetSchema::Nia | AssetSchema::Cfa | AssetSchema::Ifa | AssetSchema::Bfa => {
-                        None
-                    }
-                };
+                        AssetSchema::Nia
+                        | AssetSchema::Cfa
+                        | AssetSchema::Ifa
+                        | AssetSchema::Bfa => None,
+                    };
 
-                // post consignment(s) and optional media(s)
-                let asset_transfer_dir = self.get_asset_transfer_dir(&transfer_dir, asset_id);
-                let consignment_hash = consignment_hashes[asset_id].clone();
-                self.post_transfer_data(
-                    &mut info_contents_asset.recipients,
-                    asset_transfer_dir,
-                    self.get_asset_medias(txn, asset.media_idx, token)?,
-                    &sender_sk,
-                    &sender_pubkey_hex,
-                    sender_transport_endpoint.as_deref(),
-                    &consignment_hash,
-                    batch,
-                )?;
+                    // post consignment(s) and optional media(s)
+                    let asset_transfer_dir = self.get_asset_transfer_dir(&transfer_dir, asset_id);
+                    let consignment_hash = consignment_hashes[asset_id].clone();
+                    self.post_transfer_data(
+                        &mut info_contents_asset.recipients,
+                        asset_transfer_dir,
+                        self.get_asset_medias(txn, asset.media_idx, token)?,
+                        &sender_sk,
+                        &sender_pubkey_hex,
+                        sender_transport_endpoint.as_deref(),
+                        &consignment_hash,
+                        batch,
+                        &mut maybe_delivered,
+                    )?;
+                }
+                Ok(())
+            };
+            if let Err(e) = post_all() {
+                // a recipient may have the consignment and, through it, the signed TX (embedded
+                // in a donation's, released by the sender proxy once ACKed otherwise), so it may
+                // broadcast it: dropping the operation would lose track of its inputs and change.
+                // It's then saved as if the posts succeeded, for the refresh to settle it if the
+                // TX is broadcast or fail it once expired, unless it's known that no recipient
+                // can broadcast the TX
+                // TODO: replace with the operation journal (RGB-Tools/rgb-lib#128)
+                //
+                // the sender proxy is asked to revoke the signed TX of a registered operation,
+                // even if no post reached a recipient proxy at this attempt to end the send (the
+                // signed TX is not to be left there for an operation the wallet gives up on)
+                //
+                // a wallet sharing its operations doesn't ask for that: the other wallets would
+                // not know and the recipients, once they ACK, could no longer obtain the signed
+                // TX of an operation that the wallets go on ending. Such a wallet doesn't give up
+                // on the operation either, as it ends it again later
+                let clean_ack = registration
+                    .as_ref()
+                    .filter(|_| !self.shares_operations())
+                    .map(|(proxy_client, transfer_ids)| {
+                        clean_ack_signed(proxy_client, transfer_ids, &sender_sk)
+                    });
+                match &clean_ack {
+                    // the signed TX can no longer be released, so the operation is dropped. The
+                    // post error is returned as it is, for the caller to tell what went wrong,
+                    // while ending the send again tells that it was cancelled (a new send is
+                    // needed)
+                    Some(Ok(CleanAckOutcome::Revoked)) => {
+                        info!(
+                            self.logger(),
+                            "Signed TX revoked after a failed post, dropping the send: {e}"
+                        );
+                        mark_send_cancelled(&e.to_string());
+                        return Err(e);
+                    }
+                    // a recipient has the signed TX
+                    Some(Ok(CleanAckOutcome::Released)) => warn!(
+                        self.logger(),
+                        "Signed TX not revoked after a failed post, as it's been released"
+                    ),
+                    // the sender proxy knew the operation when this attempt to end the send
+                    // began, so it lost it since (e.g. it dropped its data)
+                    Some(Ok(CleanAckOutcome::Unknown)) => warn!(
+                        self.logger(),
+                        "Signed TX not revoked after a failed post, as the sender proxy lost the operation while the send was being ended"
+                    ),
+                    Some(Err(clean_ack_err)) => warn!(
+                        self.logger(),
+                        "Signed TX not revoked after a failed post: {clean_ack_err}"
+                    ),
+                    // the revocation was not asked for
+                    None => {}
+                }
+                // unless a recipient is known to have the signed TX, nothing happened if no
+                // recipient can have the consignment, and the send can be ended again
+                if !matches!(clean_ack, Some(Ok(CleanAckOutcome::Released))) && !maybe_delivered {
+                    return Err(e);
+                }
+                warn!(
+                    self.logger(),
+                    "Saving the operation, as a recipient may have its consignment: {e}"
+                );
             }
         }
 
@@ -8953,6 +9267,9 @@ pub trait WalletOnline: WalletOffline {
             Some(&sender_transport_endpoint),
             &consignment_hash,
             false,
+            // a recipient cannot complete the mint with the consignment alone (the TX is not
+            // signed yet), so whether it may have been delivered doesn't matter on error
+            &mut false,
         )?;
 
         Ok(begin_operation_data)
@@ -10413,6 +10730,12 @@ pub trait RgbWalletOpsOnline: RgbWalletOpsOffline + WalletOnline {
     /// sender proxy's clock as well (a fixed clock skew margin is added), as the proxy may release
     /// its TX until then.
     ///
+    /// If refreshing the transfer fails, the error is returned and the transfer is not failed
+    /// until it has expired, as the error could be transient. This includes a receive whose TX the
+    /// wallet's node refuses for its fee ([`Error::MinFeeNotMet`], [`Error::MaxFeeExceeded`]), as
+    /// the TX may still be broadcast elsewhere. The same fee errors don't prevent failing an
+    /// outgoing transfer.
+    ///
     /// A mint, either sent and not ended yet or received and checked (see
     /// [`get_received_mint`](RgbWalletOpsOffline::get_received_mint)), doesn't expire by a
     /// timestamp but by the external chain block its lock has to be included before: the
@@ -10494,14 +10817,14 @@ pub trait RgbWalletOpsOnline: RgbWalletOpsOffline + WalletOnline {
     /// case they proceed to wait for confirmations). A transfer waiting for the counterparty's
     /// broadcast is only failed once expired, as the counterparty may still broadcast until then.
     ///
-    /// An outgoing transfer whose sender proxy no longer knows the operation, or serves an ACK
-    /// with an invalid signature (the refresh then reports [`Error::InvalidContentSignature`] for
-    /// it), is failed once its broadcast deadline (its expiration plus the sender proxy retention
-    /// grace) has passed on the proxy's clock as well (a fixed clock skew margin is added), unless
-    /// its TX is found on-chain first, in which case it proceeds to wait for confirmations. While
-    /// waiting, the refresh reports [`Error::OperationNotFound`] for a transfer the proxy no longer
-    /// knows. This accepts the residual risk of a recipient that obtained the TX broadcasting it
-    /// later.
+    /// An outgoing transfer whose sender proxy no longer knows the operation, or serves an ACK with
+    /// an invalid or missing signature (the refresh then reports [`Error::InvalidContentSignature`]
+    /// for it), is failed once its broadcast deadline (its expiration plus the sender proxy
+    /// retention grace) has passed on the proxy's clock as well (a fixed clock skew margin is
+    /// added), unless its TX is found on-chain first, in which case it proceeds to wait for
+    /// confirmations. While waiting, the refresh reports [`Error::OperationNotFound`] for a
+    /// transfer the proxy no longer knows. This accepts the residual risk of a recipient that
+    /// obtained the TX broadcasting it later.
     ///
     /// An incoming transfer whose signed TX is released via the sender proxy is NACKed if the
     /// sender proxy retention grace is shorter than a minimum (1 day). Its TX is broadcast as soon
@@ -10641,6 +10964,11 @@ mod tests {
             check_get_ack_error(proxy_error(-500)).unwrap_err(),
             Error::Proxy { .. }
         );
+        // not a valid answer to ack.get: not to be mistaken for a batch settled as untrusted
+        assert_matches!(
+            check_get_ack_error(proxy_error(-503)).unwrap_err(),
+            Error::Proxy { .. }
+        );
     }
 
     fn batch_transfer(
@@ -10724,5 +11052,96 @@ mod tests {
         assert!(!broadcast_deadline_passed_beyond_skew_margin(&transfer));
         assert!(!expired_beyond_skew_margin(&transfer));
         assert!(!incoming_expired(&transfer, now));
+    }
+
+    #[test]
+    fn received_matches_requested() {
+        let check = |requested: Assignment, policy, received: Assignment| {
+            Wallet::received_matches_requested(&requested, policy, &received)
+        };
+
+        // amounts
+        for (received, whatever, exact, at_least) in [
+            (65, true, false, false),
+            (66, true, true, true),
+            (67, true, false, true),
+        ] {
+            for assignment in [
+                Assignment::Fungible as fn(u64) -> Assignment,
+                Assignment::InflationRight,
+            ] {
+                let requested = assignment(66);
+                let received = assignment(received);
+                assert_eq!(
+                    check(
+                        requested.clone(),
+                        ReceiveAmountPolicy::Whatever,
+                        received.clone()
+                    ),
+                    whatever
+                );
+                assert_eq!(
+                    check(
+                        requested.clone(),
+                        ReceiveAmountPolicy::Exact,
+                        received.clone()
+                    ),
+                    exact
+                );
+                assert_eq!(
+                    check(requested, ReceiveAmountPolicy::AtLeast, received),
+                    at_least
+                );
+            }
+        }
+
+        // no requested amount accepts any amount
+        for policy in [
+            ReceiveAmountPolicy::Whatever,
+            ReceiveAmountPolicy::Exact,
+            ReceiveAmountPolicy::AtLeast,
+        ] {
+            assert!(check(
+                Assignment::Fungible(0),
+                policy,
+                Assignment::Fungible(1)
+            ));
+        }
+
+        // a received assignment of a type different from the requested one is refused, regardless
+        // of the policy and of the amount
+        for policy in [
+            ReceiveAmountPolicy::Whatever,
+            ReceiveAmountPolicy::Exact,
+            ReceiveAmountPolicy::AtLeast,
+        ] {
+            assert!(!check(
+                Assignment::Fungible(66),
+                policy,
+                Assignment::InflationRight(66)
+            ));
+            assert!(!check(
+                Assignment::Fungible(66),
+                policy,
+                Assignment::NonFungible
+            ));
+            assert!(!check(
+                Assignment::InflationRight(5),
+                policy,
+                Assignment::Fungible(5)
+            ));
+            assert!(!check(
+                Assignment::NonFungible,
+                policy,
+                Assignment::Fungible(1)
+            ));
+        }
+
+        // same type without an amount is accepted
+        assert!(check(
+            Assignment::NonFungible,
+            ReceiveAmountPolicy::Whatever,
+            Assignment::NonFungible
+        ));
     }
 }

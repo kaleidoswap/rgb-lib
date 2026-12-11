@@ -43,7 +43,11 @@ pub(crate) const UDA_FIXED_INDEX: u32 = 0;
 
 pub(crate) const MAX_ATTACHMENTS: usize = 20;
 
-pub(crate) const MAX_TRANSPORT_ENDPOINTS: usize = 3;
+/// Maximum number of transport endpoints of an invoice or recipient: each proxy enforces the quota
+/// of an invoice on its own, so with more than one the invoice could receive more transfers than
+/// its quota, and the recipient would miss the extra donations, broadcast without waiting for an
+/// ACK
+pub(crate) const MAX_TRANSPORT_ENDPOINTS: usize = 1;
 
 pub(crate) const TRANSFER_DATA_FILE: &str = "transfer_data.txt";
 
@@ -71,6 +75,15 @@ pub(crate) fn max_utxo_asset_allocations() -> usize {
         return max_allocations;
     }
     MAX_UTXO_ASSET_ALLOCATIONS
+}
+
+/// Maximum number of transport endpoints (see [`MAX_TRANSPORT_ENDPOINTS`]).
+pub(crate) fn max_transport_endpoints() -> usize {
+    #[cfg(all(test, feature = "_online"))]
+    if let Some(max_transport_endpoints) = mock_max_transport_endpoints() {
+        return max_transport_endpoints;
+    }
+    MAX_TRANSPORT_ENDPOINTS
 }
 
 /// The ID of the contract a contract `link` (e.g. [`LinkableSchemaWrapper::link_from`]) points
@@ -199,10 +212,11 @@ pub trait WalletOffline: WalletBackup {
                 details: s!("transport endpoints cannot be empty strings"),
             });
         }
-        if transport_endpoints.len() > MAX_TRANSPORT_ENDPOINTS {
+        let max_transport_endpoints = max_transport_endpoints();
+        if transport_endpoints.len() > max_transport_endpoints {
             return Err(Error::InvalidTransportEndpoints {
                 details: format!(
-                    "library supports at max {MAX_TRANSPORT_ENDPOINTS} transport endpoints"
+                    "library supports at max {max_transport_endpoints} transport endpoints"
                 ),
             });
         }
@@ -1359,6 +1373,7 @@ pub trait WalletOffline: WalletBackup {
         #[cfg_attr(not(feature = "_online"), allow(unused_variables))] online: Option<Online>,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: i64,
         transport_endpoints: Vec<String>,
         recipient_type: RecipientType,
@@ -1397,6 +1412,12 @@ pub trait WalletOffline: WalletBackup {
             return Err(Error::UnsupportedAddressReuse {
                 details: s!("a witness receive reusing an address requires transport endpoints"),
             });
+        }
+        // a policy checking the received amount needs an amount to check it against
+        if receive_amount_policy != ReceiveAmountPolicy::Whatever
+            && assignment.requested_amount().is_none()
+        {
+            return Err(Error::NoReceiveAmount);
         }
         // the blinded UTXO needs room for an allocation per transfer the invoice can receive
         if recipient_type == RecipientType::Blind && quota > self.max_utxo_allocations() {
@@ -1487,8 +1508,6 @@ pub trait WalletOffline: WalletBackup {
         } else {
             vec![]
         };
-        #[cfg(not(feature = "_online"))]
-        let earlier_receives_to_share = vec![];
         let (schema, contract_id) = if let Some(aid) = asset_id.clone() {
             let asset = txn.check_asset_exists(aid.clone())?;
             let contract_id = ContractId::from_str(&aid).expect("invalid contract ID");
@@ -1657,6 +1676,7 @@ pub trait WalletOffline: WalletBackup {
         Ok(ReceiveDataInternal {
             asset_id,
             detected_assignment,
+            receive_amount_policy,
             invoice_string,
             recipient_id,
             endpoints,
@@ -1673,6 +1693,7 @@ pub trait WalletOffline: WalletBackup {
             invoice_deadline,
             receive_dir,
             address: witness_address,
+            #[cfg(feature = "_online")]
             earlier_receives_to_share,
         })
     }
@@ -1718,7 +1739,7 @@ pub trait WalletOffline: WalletBackup {
         recipient_id: &str,
     ) -> Result<Vec<DbTransfer>, Error> {
         let mut to_share = vec![];
-        for transfer in txn.get_incoming_transfers_by_recipient_id(recipient_id)? {
+        for (transfer, _) in txn.get_incoming_transfers_by_recipient_id(recipient_id)? {
             if !matches!(
                 transfer.recipient_type,
                 Some(RecipientTypeFull::Witness { .. })
@@ -1803,6 +1824,9 @@ pub trait WalletOffline: WalletBackup {
                 receive_data_internal.recipient_pubkey.clone(),
             )),
             recipient_encryption: ActiveValue::Set(receive_data_internal.encryption),
+            receive_amount_policy: ActiveValue::Set(Some(
+                receive_data_internal.receive_amount_policy,
+            )),
             ..Default::default()
         };
         let transfer_idx = txn.set_transfer(transfer)?;
@@ -2654,6 +2678,11 @@ pub trait WalletOffline: WalletBackup {
             .into_iter()
             .map(BdkOutPoint::from)
             .collect();
+        // BDK can know colored UTXOs the DB doesn't yet: they may carry allocations
+        outpoints.extend(
+            self.filter_unspents(KeychainKind::External)
+                .map(|u| u.outpoint),
+        );
         outpoints.extend(self.get_reserved_vanilla_outpoints(txn)?);
         Ok(outpoints)
     }
@@ -3435,8 +3464,10 @@ pub trait WalletOffline: WalletBackup {
             entropy,
             max_bundles,
             |contract_id, bundle, witness_tx| {
-                // collect the RGB inputs allocated in stock to the spent outputs
+                // collect the RGB inputs allocated in stock to the spent outputs, along with the
+                // state they carry, which the validation scripts of the schema read
                 let mut stock_inputs = HashMap::new();
+                let mut stock_states = HashMap::new();
                 if let Ok(ass_map) =
                     stock.contract_assignments_for(contract_id, prev_outputs.iter().copied())
                 {
@@ -3445,13 +3476,47 @@ pub trait WalletOffline: WalletBackup {
                         for (opout, state) in opout_state_map {
                             let assignment = Assignment::from_opout_and_state(opout, &state);
                             stock_inputs.insert(opout, (outpoint, assignment));
+                            let state = match state {
+                                AllocatedState::Void => RevealedState::Void,
+                                AllocatedState::Amount(value) => RevealedState::Fungible(value),
+                                AllocatedState::Data(data) => RevealedState::Structured(data),
+                            };
+                            stock_states.insert(opout, state);
                         }
                     }
                 }
 
+                // inspect bundle transitions
+                let chain_net = stock.genesis(contract_id)?.chain_net;
+                let asset_schema = AssetSchema::get_from_contract_id(contract_id, &stock)?;
+                let is_ours = |seal: &BuilderSeal<GraphSeal>| {
+                    Some(match seal {
+                        BuilderSeal::Revealed(seal) => {
+                            is_revealed_seal_ours(seal.txid, seal.vout.into_u32())
+                        }
+                        BuilderSeal::Concealed(seal) => {
+                            stock.seal_of_secret(*seal).unwrap_or(None).is_some()
+                        }
+                    })
+                };
+                let mut operation = bundle_info(
+                    contract_id,
+                    Some(asset_schema),
+                    chain_net,
+                    bundle,
+                    witness_tx,
+                    true,
+                    true,
+                    true,
+                    |opout| stock_inputs.get(&opout).cloned(),
+                    is_ours,
+                    |_| None,
+                )?;
+
                 // safety check: ensure the bundle spends all the stock inputs, as the ones it
                 // doesn't spend would be lost (inputs missing in stock are detected when
-                // inspecting the bundle)
+                // inspecting the bundle). Done once the bundle is inspected, so that one not
+                // disclosing a transition is reported as such, as it is without a wallet
                 let bundle_input_opouts: HashSet<_> = bundle
                     .known_transitions
                     .iter()
@@ -3470,31 +3535,22 @@ pub trait WalletOffline: WalletBackup {
                     });
                 }
 
-                // inspect bundle transitions
-                let chain_net = stock.genesis(contract_id)?.chain_net;
-                let asset_schema = AssetSchema::get_from_contract_id(contract_id, &stock)?;
-                let is_ours = |seal: &BuilderSeal<GraphSeal>| {
-                    Some(match seal {
-                        BuilderSeal::Revealed(seal) => {
-                            is_revealed_seal_ours(seal.txid, seal.vout.into_u32())
-                        }
-                        BuilderSeal::Concealed(seal) => {
-                            stock.seal_of_secret(*seal).unwrap_or(None).is_some()
-                        }
-                    })
-                };
-                bundle_info(
+                // safety check: ensure the transitions follow the rules of the schema of the
+                // asset, as an operation breaking them would close the seals of the spent
+                // allocations over transitions no one accepts
+                let schema_rules = asset_schema.schema_rules();
+                let structures = check_bundle_structure(
                     contract_id,
-                    Some(asset_schema),
-                    chain_net,
+                    &schema_rules,
                     bundle,
-                    witness_tx,
-                    true,
-                    true,
-                    |opout| stock_inputs.get(&opout).cloned(),
-                    is_ours,
-                    |_| None,
-                )
+                    witness_tx.compute_txid(),
+                )?;
+                check_bundle_scripts(contract_id, &schema_rules, bundle, &structures, |opout| {
+                    stock_states.get(&opout).cloned()
+                })?;
+                operation.checked_schema = Some(asset_schema);
+
+                Ok(operation)
             },
         )
     }
@@ -3548,7 +3604,7 @@ pub trait WalletOffline: WalletBackup {
             )?;
             stock.store_spv_proofs(spv_proofs)?;
             let asset_transfer_dir = self.get_asset_transfer_dir(transfer_dir, asset_id);
-            fs::create_dir_all(&asset_transfer_dir)?;
+            create_dir_synced(&asset_transfer_dir)?;
             let consignment_path = self.get_send_consignment_path_impl(asset_transfer_dir);
             atomic_write_with(&consignment_path, |tmp| Ok(consignment.save_file(tmp)?))?;
         }
@@ -4730,11 +4786,15 @@ pub trait RgbWalletOpsOffline: WalletOffline + WalletBackup {
     /// what only the wallet knows: the PSBT inputs are checked to all be the wallet's, the
     /// allocations the transitions spend are resolved from the wallet (an input that isn't
     /// allocated in it, or that the bundle doesn't spend, is an error) and the outputs report
-    /// whether they are the wallet's. The assignment types of the transitions are also checked
-    /// against the schemas of their assets, which the wallet has the genesis of. As there, a
-    /// fascia file larger than `max_fascia_size` bytes is refused with [`Error::FileTooLarge`]
-    /// before being decoded, and a fascia with more than `max_bundles` bundles before inspecting
-    /// them.
+    /// whether they are the wallet's. The transitions are also checked against the rules of the
+    /// schemas of their assets, which the wallet has the genesis of: both their structure, as
+    /// there when the schemas are given, and the validation scripts of the schemas, run on the
+    /// allocations the transitions spend (e.g. a transfer has to assign the amounts it spends),
+    /// so that an operation its recipients would refuse isn't signed: every operation reports
+    /// the schema it was checked against ([`RgbOperationInfo::checked_schema`]). The claims a
+    /// script pushes (the lock of a BFA mint) are not confirmed. As there, a fascia file larger
+    /// than `max_fascia_size` bytes is refused with [`Error::FileTooLarge`] before being decoded,
+    /// and a fascia with more than `max_bundles` bundles before inspecting them.
     fn inspect_fascia(
         &self,
         psbt: String,
