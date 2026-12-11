@@ -1259,12 +1259,26 @@ pub trait WalletCore {
             .filter(|u| u.keychain == KeychainKind::External)
             .map(|u| u.outpoint.to_string())
             .collect();
+        // a TX BDK knows but no longer holds as canonical (replaced or evicted before confirming)
+        // can be reported again: its TXOs kept by `drop_db_txos_of_replaced_txs` are not spent,
+        // and marking them so would hide them for good, as nothing clears the flag
+        let canonical_txids: HashSet<Txid> = self
+            .bdk_wallet()
+            .transactions()
+            .map(|tx| tx.tx_node.txid)
+            .collect();
 
         for txo in txn.iter_txos()? {
             if !(txo.exists && !txo.spent && !txo.pending_witness) {
                 continue;
             }
             if bdk_unspent_outpoints.contains(&txo.outpoint().to_string()) {
+                continue;
+            }
+            let txid = Txid::from_str(&txo.txid).expect("DB holds valid txids");
+            if !canonical_txids.contains(&txid)
+                && self.bdk_wallet().tx_graph().get_tx(txid).is_some()
+            {
                 continue;
             }
             let mut active: DbTxoActMod = txo.into();

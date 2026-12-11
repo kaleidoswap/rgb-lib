@@ -3200,7 +3200,18 @@ impl Wallet {
         // the swap TX spends foreign outputs, which BDK needs to verify its signatures
         self.insert_foreign_prev_txouts(&tx)?;
         let seen_at = now().unix_timestamp() as u64;
-        self.bdk_wallet_mut().apply_unconfirmed_txs([(tx, seen_at)]);
+        // BDK drops, without an error, a TX whose signatures of this wallet's inputs it can't
+        // verify: report it, as its outputs would otherwise never become spendable
+        for event in self
+            .bdk_wallet_mut()
+            .apply_unconfirmed_txs_events([(tx, seen_at)])
+        {
+            if let bdk_wallet::WalletEvent::TxRejected { txid, reason, .. } = event {
+                return Err(swap_invalid(format!(
+                    "swap transaction {txid} rejected by the wallet: {reason}"
+                )));
+            }
+        }
         let txn = self.database().begin_transaction()?;
         self.persist_and_commit(txn)
     }

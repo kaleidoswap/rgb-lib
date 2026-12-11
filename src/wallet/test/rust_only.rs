@@ -7092,7 +7092,8 @@ fn import_asset_contract_refuses_a_second_instance() {
 
     assert_eq!(first.asset_id, asset.asset_id);
     assert_eq!(second.asset_id, asset.asset_id);
-    assert_ne!(first.already_imported, second.already_imported);
+    assert!(!first.already_imported);
+    assert!(second.already_imported);
     let wallet = Wallet::new(wallet_data, keys).unwrap();
     assert_eq!(
         wallet.get_asset_balance(asset.asset_id).unwrap(),

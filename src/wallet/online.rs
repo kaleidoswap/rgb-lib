@@ -520,8 +520,17 @@ pub trait WalletOnline: WalletOffline {
         // apply the broadcast TX into BDK directly so its outputs are immediately visible
         // (revealed change SPKs match without needing a wallet sync)
         let seen_at = now().unix_timestamp() as u64;
-        self.bdk_wallet_mut()
-            .apply_unconfirmed_txs([(tx.clone(), seen_at)]);
+        for event in self
+            .bdk_wallet_mut()
+            .apply_unconfirmed_txs_events([(tx.clone(), seen_at)])
+        {
+            if let bdk_wallet::WalletEvent::TxRejected { txid, reason, .. } = event {
+                warn!(
+                    self.logger(),
+                    "The wallet rejected the broadcast TX {txid}: {reason}"
+                );
+            }
+        }
         // the TX is on the network now and the enclosing transaction may still fail or take a
         // while to commit: keep a copy on disk so a crash cannot lose it
         self.flush_bdk_pending()?;
