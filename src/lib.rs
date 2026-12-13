@@ -242,18 +242,19 @@ pub use crate::{
 };
 #[cfg(feature = "wallet")]
 pub use crate::{
-    database::enums::{TransferStatus, WalletTransactionType},
+    database::enums::{ReceiveAmountPolicy, TransferStatus, WalletTransactionType},
     wallet::utils::block_on,
     wallet::{RecipientType, TransactionType, TransferKind, Wallet, backup::restore_backup},
 };
 
 #[cfg(feature = "_validation")]
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use std::cell::RefCell;
 // `cmp::Ordering` is qualified, as the crate also imports `sync::atomic::Ordering`
 #[cfg(feature = "esplora")]
 use std::cmp;
 #[cfg(all(test, unix, feature = "wallet"))]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 #[cfg(any(feature = "wallet", feature = "_validation"))]
 use std::path::PathBuf;
 #[cfg(all(test, feature = "wallet"))]
@@ -277,6 +278,7 @@ use std::{
     hash::Hash,
     io::Write,
     panic,
+    rc::Rc,
     sync::{Arc, LazyLock, Mutex},
 };
 // also needed without the wallet, to fill in the SPV proofs a consignment is missing
@@ -305,6 +307,8 @@ use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{TxIn, absolute::LockTime};
 #[cfg(any(feature = "electrum", feature = "esplora"))]
 use bdk_wallet::chain::spk_client::{FullScanRequest, FullScanResponse, SyncRequest, SyncResponse};
+#[cfg(feature = "bitcoind")]
+use bdk_wallet::chain::{Indexer as _, keychain_txout::KeychainTxOutIndex};
 #[cfg(feature = "bdk_file_store_migration")]
 use bdk_wallet::file_store::Store;
 #[cfg(feature = "wallet")]
@@ -407,7 +411,8 @@ use rgbstd::indexers::esplora_blocking::esplora_client::{
 use rgbstd::persistence::LegacyFsStore;
 #[cfg(feature = "wallet")]
 use rgbstd::{
-    Allocation, BundleId, Identity, OutputSeal, OwnedFraction, RevealedData, TokenIndex, Vout,
+    Allocation, BundleId, ExposedState as _, Identity, OutputSeal, OwnedFraction, RevealedData,
+    RevealedState, TokenIndex, Vout,
     containers::{Contract, SealWitness},
     contract::{
         AllocatedState, ContractBuilder, ContractData, FilteredContractState, LinkError,
@@ -426,6 +431,7 @@ use rgbstd::{
     },
     txout::ExplicitSeal,
     validation::{SchemaDefinition, WitnessOrdProvider},
+    vm::ContractStateEvolve as _,
 };
 use rgbstd::{
     Amount, Assignments, ExposedSeal, GlobalStateType, KnownTransition, Layer1, Operation as _,
@@ -453,7 +459,8 @@ use rgbstd::{
         RejectListLocation, RejectListUrl, TokenData, UnicodeTicker,
     },
     txout::{BlindSeal, SealTxid, TxPtr, TxoSeal},
-    validation::{DbcProof, OpsDag, SchemaRules, Warning},
+    validation::{DbcProof, OpsDag, SchemaRules, StructurallyValid, Warning},
+    vm::OrdOpRef,
 };
 #[cfg(test)]
 use rgbstd::{Assign, VoidState, assignments::AssignVec};
@@ -556,18 +563,20 @@ use crate::no_wallet::{EvmRejectList, EvmRejectListEntry};
 #[cfg(feature = "wallet")]
 use crate::no_wallet::{
     Outpoint, RgbBridgeLocationInfo, RgbRejectListInfo, beneficiary_from_script_buf, bundle_info,
-    fascia_from_file, fascia_inspection, read_fascia,
+    check_bundle_scripts, check_bundle_structure, fascia_from_file, fascia_inspection, read_fascia,
 };
 #[cfg(any(feature = "wallet", feature = "_validation"))]
 use crate::utils::atomic_write_with;
 #[cfg(feature = "wallet")]
-use crate::utils::{atomic_tmp_path, atomic_write, sync_dir};
+use crate::utils::{atomic_tmp_path, atomic_write, create_dir_synced, sync_dir};
+#[cfg(all(test, feature = "wallet"))]
+use crate::wallet::test::RestorePermissions;
 #[cfg(feature = "_online")]
 #[cfg(test)]
 use crate::wallet::test::{
-    accept_multiple_allocations, count_received_consignment_validation, mock_chain_tx,
-    mock_clock_skew_margin, mock_confirmation_margin, mock_get_consignment_fail,
-    mock_hub_accept_pending, mock_input_unspents, mock_local_version,
+    accept_multiple_allocations, count_received_consignment_validation, mock_broadcast_fail,
+    mock_chain_tx, mock_clock_skew_margin, mock_confirmation_margin, mock_get_consignment_fail,
+    mock_hub_accept_pending, mock_input_unspents, mock_local_version, mock_max_transport_endpoints,
     mock_max_utxo_asset_allocations, mock_min_retention_grace, mock_mint_kept_amount,
     mock_retention_grace, mock_send_end_crash, mock_spam_hidden_spends,
     mock_spam_recipient_assignments, mock_transfer_delete_fail, skip_build_dag,
@@ -677,9 +686,12 @@ use crate::{
     },
     wallet::{AssetFilter, Balance, LocalRgbAllocation, LocalUnspent, NUM_KNOWN_SCHEMAS},
 };
-// the mock electrum server of the validation tests, shared with the wallet ones
+// the genesis header and the mock electrum server of the validation tests, shared with the wallet
+// ones
 #[cfg(all(test, feature = "electrum"))]
-use crate::no_wallet::validation::tests::start_single_connection_electrum_mock;
+use crate::no_wallet::validation::tests::{
+    GENESIS_HEADER_HEX, start_single_connection_electrum_mock,
+};
 #[cfg(all(test, feature = "wallet"))]
 use crate::{
     keys::generate_keys,

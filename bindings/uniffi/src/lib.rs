@@ -25,8 +25,8 @@ use rgb_lib::wallet::vss::{
 };
 use rgb_lib::{
     AssetSchema, Assignment as RgbLibAssignment, BitcoinNetwork, CloseMethod, ContractId,
-    Encryption, Error as RgbLibError, FileContent, RgbTransfer, TransferStatus, TransportType,
-    WalletTransactionType,
+    Encryption, Error as RgbLibError, FileContent, ReceiveAmountPolicy, RgbTransfer,
+    TransferStatus, TransportType, WalletTransactionType,
     bdk_wallet::bitcoin::{OutPoint as BitcoinOutPoint, Psbt, Txid},
     keys::{Keys, WitnessVersion},
     no_wallet::{
@@ -66,7 +66,7 @@ use rgb_lib::{
         TransferKind, TransferScope as RgbLibTransferScope, TransferTransportEndpoint,
         TransitionGlobal as RgbLibTransitionGlobal, TransportEndpoint as RgbLibTransportEndpoint,
         TypeOfAssignment, TypeOfTransition, Unspent as RgbLibUnspent, UserRole, Utxo,
-        ValidatedWitness as RgbLibValidatedWitness, ValidationOptions,
+        ValidatedWitness as RgbLibValidatedWitness, ValidationOptions as RgbLibValidationOptions,
         ValidationWarning as RgbLibValidationWarning, Wallet as RgbLibWallet, WalletData,
         WalletDescriptors, WitnessData, WitnessValidationStatus as RgbLibWitnessValidationStatus,
         WitnessWithoutProof,
@@ -412,6 +412,23 @@ fn save_rgb_transfer(transfer: &RgbTransfer) -> Result<Vec<u8>, RgbLibError> {
     Ok(buf)
 }
 
+pub struct ValidationOptions {
+    pub bitcoin_network: BitcoinNetwork,
+    pub offchain_txid: Option<String>,
+    pub expected_asset_id: Option<String>,
+    pub inspect: Option<BundleFilter>,
+}
+impl From<ValidationOptions> for RgbLibValidationOptions {
+    fn from(orig: ValidationOptions) -> Self {
+        Self {
+            bitcoin_network: orig.bitcoin_network,
+            offchain_txid: orig.offchain_txid,
+            expected_asset_id: orig.expected_asset_id,
+            inspect: orig.inspect.map(|f| f.into()),
+        }
+    }
+}
+
 pub struct ConsignmentValidation {
     pub consignment_id: String,
     pub is_transfer: bool,
@@ -420,6 +437,7 @@ pub struct ConsignmentValidation {
     pub safe_height: Option<u32>,
     pub witnesses: Vec<ValidatedWitness>,
     pub warnings: Vec<ValidationWarning>,
+    pub inspection: Option<ConsignmentInspection>,
 }
 impl From<RgbLibConsignmentValidation> for ConsignmentValidation {
     fn from(orig: RgbLibConsignmentValidation) -> Self {
@@ -431,6 +449,7 @@ impl From<RgbLibConsignmentValidation> for ConsignmentValidation {
             safe_height: orig.safe_height,
             witnesses: orig.witnesses.into_iter().map(|w| w.into()).collect(),
             warnings: orig.warnings.into_iter().map(|w| w.into()).collect(),
+            inspection: orig.inspection.map(|i| i.into()),
         }
     }
 }
@@ -452,7 +471,11 @@ impl From<RgbLibValidatedWitness> for ValidatedWitness {
 
 // temporary solution needed because the UDL Enum and Remote attributes are incompatible with each other
 pub enum WitnessValidationStatus {
-    Mined { height: u32, timestamp: i64 },
+    Mined {
+        height: u32,
+        timestamp: i64,
+        block_hash: Option<String>,
+    },
     Tentative,
     Ignored,
     Archived,
@@ -460,9 +483,15 @@ pub enum WitnessValidationStatus {
 impl From<RgbLibWitnessValidationStatus> for WitnessValidationStatus {
     fn from(orig: RgbLibWitnessValidationStatus) -> Self {
         match orig {
-            RgbLibWitnessValidationStatus::Mined { height, timestamp } => {
-                WitnessValidationStatus::Mined { height, timestamp }
-            }
+            RgbLibWitnessValidationStatus::Mined {
+                height,
+                timestamp,
+                block_hash,
+            } => WitnessValidationStatus::Mined {
+                height,
+                timestamp,
+                block_hash,
+            },
             RgbLibWitnessValidationStatus::Tentative => WitnessValidationStatus::Tentative,
             RgbLibWitnessValidationStatus::Ignored => WitnessValidationStatus::Ignored,
             RgbLibWitnessValidationStatus::Archived => WitnessValidationStatus::Archived,
@@ -602,6 +631,7 @@ pub struct Transfer {
     pub updated_at: i64,
     pub status: TransferStatus,
     pub requested_assignment: Option<Assignment>,
+    pub receive_amount_policy: Option<ReceiveAmountPolicy>,
     pub assignments: Vec<Assignment>,
     pub kind: TransferKind,
     pub txid: Option<String>,
@@ -624,6 +654,7 @@ impl From<RgbLibTransfer> for Transfer {
             updated_at: orig.updated_at,
             status: orig.status,
             requested_assignment: orig.requested_assignment.map(|a| a.into()),
+            receive_amount_policy: orig.receive_amount_policy,
             assignments: orig.assignments.into_iter().map(|a| a.into()).collect(),
             kind: orig.kind,
             txid: orig.txid,
@@ -648,6 +679,7 @@ impl From<Transfer> for RgbLibTransfer {
             updated_at: orig.updated_at,
             status: orig.status,
             requested_assignment: orig.requested_assignment.map(|a| a.into()),
+            receive_amount_policy: orig.receive_amount_policy,
             assignments: orig.assignments.into_iter().map(|a| a.into()).collect(),
             kind: orig.kind,
             txid: orig.txid,
@@ -890,6 +922,7 @@ pub struct RgbOperationInfo {
     pub committed_transition_count: u32,
     pub committed_input_count: u32,
     pub transitions: Vec<RgbTransitionInfo>,
+    pub checked_schema: Option<AssetSchema>,
 }
 impl From<RgbLibRgbOperationInfo> for RgbOperationInfo {
     fn from(orig: RgbLibRgbOperationInfo) -> Self {
@@ -898,6 +931,7 @@ impl From<RgbLibRgbOperationInfo> for RgbOperationInfo {
             committed_transition_count: orig.committed_transition_count,
             committed_input_count: orig.committed_input_count,
             transitions: orig.transitions.into_iter().map(|t| t.into()).collect(),
+            checked_schema: orig.checked_schema,
         }
     }
 }
@@ -908,6 +942,7 @@ impl From<RgbOperationInfo> for RgbLibRgbOperationInfo {
             committed_transition_count: orig.committed_transition_count,
             committed_input_count: orig.committed_input_count,
             transitions: orig.transitions.into_iter().map(|t| t.into()).collect(),
+            checked_schema: orig.checked_schema,
         }
     }
 }
@@ -1673,6 +1708,7 @@ fn inspect_fascia(
     max_fascia_size: u64,
     max_bundles: u32,
     bitcoin_network: BitcoinNetwork,
+    asset_schemas: Option<HashMap<String, AssetSchema>>,
 ) -> Result<RgbInspection, RgbLibError> {
     rgb_lib::no_wallet::inspect_fascia(
         psbt,
@@ -1681,6 +1717,7 @@ fn inspect_fascia(
         max_fascia_size,
         max_bundles,
         bitcoin_network,
+        asset_schemas,
     )
     .map(|i| i.into())
 }
@@ -1697,7 +1734,7 @@ fn validate_consignment(
         &indexer_config.into(),
         &evm_rpc_urls,
         min_confirmations,
-        &options,
+        &options.into(),
     )
     .map(|v| v.into())
 }
@@ -1887,6 +1924,7 @@ impl Wallet {
         online: Option<Online>,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
@@ -1897,6 +1935,7 @@ impl Wallet {
             online,
             asset_id,
             assignment.into(),
+            receive_amount_policy,
             expiration_timestamp,
             transport_endpoints,
             min_confirmations,
@@ -1911,6 +1950,7 @@ impl Wallet {
         online: Option<Online>,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
@@ -1922,6 +1962,7 @@ impl Wallet {
             online,
             asset_id,
             assignment.into(),
+            receive_amount_policy,
             expiration_timestamp,
             transport_endpoints,
             min_confirmations,
@@ -2855,6 +2896,7 @@ impl MultisigWallet {
         online: Online,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
@@ -2864,6 +2906,7 @@ impl MultisigWallet {
             online,
             asset_id,
             assignment.into(),
+            receive_amount_policy,
             expiration_timestamp,
             transport_endpoints,
             min_confirmations,
@@ -2876,6 +2919,7 @@ impl MultisigWallet {
         online: Online,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
@@ -2885,6 +2929,7 @@ impl MultisigWallet {
             online,
             asset_id,
             assignment.into(),
+            receive_amount_policy,
             expiration_timestamp,
             transport_endpoints,
             min_confirmations,

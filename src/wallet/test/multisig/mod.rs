@@ -467,8 +467,19 @@ fn success() {
 
     println!("\n=== blind receive new asset (singlesig → wlt_1) ===");
     let nia_asset_2 = singlesig_wlt.issue_asset_nia(None);
-    let receive_data = wlt_1.blind_receive();
+    let receive_data = wlt_1.blind_receive_with_policy(
+        Assignment::Fungible(AMOUNT_SMALL),
+        ReceiveAmountPolicy::Exact,
+    );
     sync_wallets_full(&mut [&mut wlt_2, &mut wlt_3]);
+    // the receive amount policy is propagated to the other cosigners
+    for wlt in [&wlt_1, &wlt_2, &wlt_3] {
+        let transfer = wlt.get_test_transfer_recipient(&receive_data.recipient_id);
+        assert_eq!(
+            transfer.receive_amount_policy,
+            Some(ReceiveAmountPolicy::Exact)
+        );
+    }
     let recipient_map = HashMap::from([(
         nia_asset_2.asset_id.clone(),
         vec![Recipient {
@@ -1145,6 +1156,7 @@ fn fail() {
             wlt_1.online,
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             vec![],
             MIN_CONFIRMATIONS,
@@ -1158,6 +1170,7 @@ fn fail() {
             wlt_1.online,
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             vec![],
             MIN_CONFIRMATIONS,
@@ -1276,17 +1289,17 @@ fn fail() {
     println!("setting MOCK_LOCAL_VERSION");
     MOCK_LOCAL_VERSION.replace(Some(s!("0.2")));
     let mut wlt_badversion_multisig =
-        get_test_ms_wallet(&multisig_wlt_keys, format!("{random_str}_1"));
+        get_test_ms_wallet(&multisig_wlt_keys, format!("{random_str}_badversion"));
     let err = ms_go_online_res(&mut wlt_badversion_multisig, &cosigner_tokens[0]).unwrap_err();
     assert_matches!(err, Error::MultisigHubService { details: d } if d == "rgb-lib version mismatch: local version is 0.2 but hub requires 0.3");
 
     // expired token
     let mut wlt_badtoken_multisig =
-        get_test_ms_wallet(&multisig_wlt_keys, format!("{random_str}_3"));
+        get_test_ms_wallet(&multisig_wlt_keys, format!("{random_str}_badtoken"));
     let expired_token = create_token(
         &root_keypair,
         Role::Cosigner(cosigner_xpubs[0].clone()),
-        Some(Utc::now() - Duration::from_secs(1)),
+        Some(SystemTime::now() - Duration::from_secs(1)),
     );
     let err = ms_go_online_res(&mut wlt_badtoken_multisig, &expired_token).unwrap_err();
     assert_matches!(err, Error::MultisigHubService { details: d } if d == "Missing or invalid credentials");
@@ -1490,6 +1503,7 @@ fn offline() {
         fake_online,
         None,
         Assignment::Any,
+        ReceiveAmountPolicy::Whatever,
         default_rcv_expiration(),
         vec![],
         0,
@@ -1565,6 +1579,7 @@ fn offline() {
         fake_online,
         None,
         Assignment::Any,
+        ReceiveAmountPolicy::Whatever,
         default_rcv_expiration(),
         vec![],
         0,
@@ -1865,6 +1880,205 @@ fn send_to_oneself() {
 }
 
 #[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+#[serial(hub)]
+fn send_post_error() {
+    initialize();
+    op_counter_reset();
+
+    let bitcoin_network = BitcoinNetwork::Regtest;
+    let threshold_colored = 2;
+    let threshold_vanilla = 2;
+    let random_str: String = rand::rng()
+        .sample_iter(&Alphanumeric)
+        .take(6)
+        .map(char::from)
+        .collect();
+
+    // multisig wallet keys
+    let wlt_1_keys = generate_keys(bitcoin_network, WitnessVersion::Taproot);
+    let wlt_2_keys = generate_keys(bitcoin_network, WitnessVersion::Taproot);
+    let wlt_3_keys = generate_keys(bitcoin_network, WitnessVersion::Taproot);
+
+    // cosigners
+    let cosigners = vec![
+        Cosigner::from_keys(&wlt_1_keys, None),
+        Cosigner::from_keys(&wlt_2_keys, None),
+        Cosigner::from_keys(&wlt_3_keys, None),
+    ];
+    let cosigner_xpubs: Vec<String> = cosigners
+        .iter()
+        .map(|c| c.account_xpub_colored.clone())
+        .collect();
+
+    // biscuit token setup
+    let root_keypair = KeyPair::new();
+    let root_public_key = root_keypair.public();
+    let mut cosigner_tokens = vec![];
+    for cosigner_xpub in &cosigner_xpubs {
+        cosigner_tokens.push(create_token(
+            &root_keypair,
+            Role::Cosigner(cosigner_xpub.clone()),
+            None,
+        ));
+    }
+
+    // hub setup
+    write_hub_config(
+        &cosigner_xpubs,
+        threshold_colored,
+        threshold_vanilla,
+        root_public_key.to_bytes_hex(),
+        None,
+    );
+    restart_multisig_hub();
+
+    // multisig wallets
+    let multisig_wlt_keys =
+        MultisigKeys::new(cosigners.clone(), threshold_colored, threshold_vanilla);
+    let mut wlt_1_multisig = get_test_ms_wallet(&multisig_wlt_keys, format!("{random_str}_1"));
+    let wlt_1_multisig_online = ms_go_online(&mut wlt_1_multisig, &cosigner_tokens[0]);
+    let mut wlt_2_multisig = get_test_ms_wallet(&multisig_wlt_keys, format!("{random_str}_2"));
+    let wlt_2_multisig_online = ms_go_online(&mut wlt_2_multisig, &cosigner_tokens[1]);
+    let mut wlt_3_multisig = get_test_ms_wallet(&multisig_wlt_keys, format!("{random_str}_3"));
+    let wlt_3_multisig_online = ms_go_online(&mut wlt_3_multisig, &cosigner_tokens[2]);
+
+    // singlesig wallets (for signing)
+    let wlt_1_singlesig = get_test_wallet_with_keys(&wlt_1_keys);
+    let wlt_2_singlesig = get_test_wallet_with_keys(&wlt_2_keys);
+    let wlt_3_singlesig = get_test_wallet_with_keys(&wlt_3_keys);
+
+    // multisig parties
+    let mut wlt_1 = ms_party!(
+        &wlt_1_singlesig,
+        &mut wlt_1_multisig,
+        wlt_1_multisig_online,
+        &cosigner_xpubs[0]
+    );
+    let mut wlt_2 = ms_party!(
+        &wlt_2_singlesig,
+        &mut wlt_2_multisig,
+        wlt_2_multisig_online,
+        &cosigner_xpubs[1]
+    );
+    let mut wlt_3 = ms_party!(
+        &wlt_3_singlesig,
+        &mut wlt_3_multisig,
+        wlt_3_multisig_online,
+        &cosigner_xpubs[2]
+    );
+
+    // fund wallet 1
+    let sats = 30_000;
+    send_sats_to_address(wlt_1.get_address(), Some(sats));
+    mine(false);
+
+    check_hub_info(&mut [&mut wlt_1, &mut wlt_2, &mut wlt_3]);
+
+    // create UTXOs
+    println!("\n=== create UTXOs ===");
+    check_wallets_up_to_date(&mut [&mut wlt_1, &mut wlt_2, &mut wlt_3]);
+    let op_init = wlt_1.create_utxos_init(false, None, None, FEE_RATE);
+    operation_complete::<CreateUtxosHandler>(
+        op_init.operation_idx,
+        &mut [&mut wlt_1, &mut wlt_2],
+        &mut [],
+        &mut [&mut wlt_3],
+        true,
+    );
+    mine(false);
+
+    // issue NIA
+    println!("\n=== issue NIA ===");
+    let IssuedAsset::Nia(nia_asset) = issue_asset(
+        &mut wlt_1,
+        &mut [&mut wlt_2, &mut wlt_3],
+        AssetSchema::Nia,
+        Some(&[AMOUNT_SMALL]),
+        None,
+    ) else {
+        unreachable!()
+    };
+
+    // send to a singlesig wallet, whose proxy the cosigners reach through a relay
+    println!("\n=== send with a post error ===");
+    let mut singlesig_wlt = get_funded_party!();
+    let relay = ProxyRelay::start();
+    let rcv_data = singlesig_wlt.blind_receive();
+    let recipient_map = HashMap::from([(
+        nia_asset.asset_id.clone(),
+        vec![Recipient {
+            assignment: Assignment::Fungible(1),
+            recipient_id: rcv_data.recipient_id.clone(),
+            public_key: Some(rcv_data.public_key.clone()),
+            expiration_timestamp: Some(rcv_data.expiration_timestamp),
+            encryption: Encryption::Optional,
+            witness_data: None,
+            transport_endpoints: vec![relay.endpoint.clone()],
+        }],
+    )]);
+    let op_init = wlt_1.send_init(recipient_map);
+    wlt_1.sync_with_hub();
+    let signed_psbt = wlt_1.sign(&op_init.psbt);
+    wlt_1.respond_to_operation(op_init.operation_idx, RespondToOperation::Ack(signed_psbt));
+
+    // wlt_2 approves the send as well, then ends it as that reaches the threshold, but it cannot
+    // reach the recipient proxy: the send is left for the cosigners to end
+    wlt_2.sync_with_hub();
+    let relay_addr = relay.stop();
+    let signed_psbt = wlt_2.sign(&op_init.psbt);
+    let result =
+        wlt_2.respond_to_operation_res(op_init.operation_idx, RespondToOperation::Ack(signed_psbt));
+    assert_matches!(result, Err(Error::Proxy { .. }));
+
+    // once the recipient proxy can be reached again every cosigner ends the send, wlt_2 included
+    let _relay = ProxyRelay::start_at(relay_addr);
+    wlt_2.sync_with_hub();
+    wlt_1.sync_with_hub();
+    wlt_3.sync_with_hub();
+    check_wallets_up_to_date(&mut [&mut wlt_1, &mut wlt_2, &mut wlt_3]);
+
+    // the recipient gets the consignment, ACKs and obtains the signed TX, which the failure of
+    // wlt_2 didn't revoke, so it broadcasts it without waiting for a cosigner to do that
+    singlesig_wlt.wait_for_refresh(None);
+    check_transfer_status(
+        &[&singlesig_wlt],
+        &[Some(&nia_asset.asset_id)],
+        None,
+        None,
+        TransferStatus::WaitingConfirmations,
+    );
+
+    // the transfer settles
+    for wlt in [&mut wlt_1, &mut wlt_2, &mut wlt_3] {
+        wlt.wait_for_refresh(Some(&nia_asset.asset_id));
+    }
+    settle_transfer(
+        &mut [&mut wlt_1, &mut wlt_2, &mut wlt_3],
+        &mut [&mut singlesig_wlt],
+        Some(&nia_asset.asset_id),
+        None,
+        Some(&op_init.psbt),
+        false,
+    );
+    check_transfer_status(
+        &[&wlt_1, &wlt_2, &wlt_3],
+        &[Some(&nia_asset.asset_id)],
+        None,
+        None,
+        TransferStatus::Settled,
+    );
+    check_transfer_status(
+        &[&singlesig_wlt],
+        &[Some(&nia_asset.asset_id)],
+        None,
+        None,
+        TransferStatus::Settled,
+    );
+    check_asset_balance(&[&singlesig_wlt], &nia_asset.asset_id, (1, 1, 1));
+}
+
 #[test]
 #[parallel]
 #[serial(hub)]

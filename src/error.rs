@@ -37,6 +37,15 @@ pub enum Error {
         asset_id: String,
     },
 
+    /// The consignment is not for the expected asset
+    #[error("Consignment is for asset {actual} instead of the expected {expected}")]
+    AssetIdMismatch {
+        /// The expected asset ID
+        expected: String,
+        /// The asset ID of the consignment
+        actual: String,
+    },
+
     /// Requested asset was not found
     #[error("Asset with id {asset_id} not found")]
     AssetNotFound {
@@ -851,6 +860,10 @@ pub enum Error {
     #[error("Issuance request with zero mint rights")]
     NoMintRights,
 
+    /// A receive amount policy different from `Whatever` requires a non-zero amount in the invoice
+    #[error("The receive amount policy requires a non-zero amount to be specified")]
+    NoReceiveAmount,
+
     /// The asset has a reject list, but no reject list resolver was provided to read it (see
     /// [`validate_consignment_with_resolver`](crate::no_wallet::validate_consignment_with_resolver))
     #[error("No reject list resolver provided to read the asset's reject list")]
@@ -957,7 +970,16 @@ pub enum Error {
         details: String,
     },
 
-    /// The proxy's registered signed TX for this operation was previously cleared
+    /// The send was cancelled at an earlier attempt to end it: a consignment could not be posted
+    /// then (the error returned by that attempt tells why) and the signed TX has been revoked on
+    /// the sender proxy, so the send can no longer complete and a new one is needed
+    #[error("Send cancelled")]
+    SendCancelled,
+
+    /// The proxy's registered signed TX for this operation was previously cleared.
+    ///
+    /// This is not returned by the wallet: ending a send whose signed TX was cleared returns
+    /// [`Error::SendCancelled`]
     #[error("Signed TX was cleared")]
     SignedTxCleared,
 
@@ -1104,10 +1126,24 @@ pub enum Error {
         details: String,
     },
 
+    /// Another wallet instance owns the directory
+    #[error("Wallet directory is already open: {path}")]
+    WalletAlreadyOpen {
+        /// The wallet directory path
+        path: String,
+    },
+
     /// The specified wallet directory already exists
     #[error("The specified wallet directory already exists: {path}")]
     WalletDirAlreadyExists {
         /// The directory path
+        path: String,
+    },
+
+    /// A restore was interrupted; restore the backup again
+    #[error("Wallet restore is incomplete; restore the backup again: {path}")]
+    WalletRestoreIncomplete {
+        /// The wallet directory path
         path: String,
     },
 

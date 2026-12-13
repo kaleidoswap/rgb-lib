@@ -39,6 +39,7 @@ fn scenario_1_encrypted_backup_restore_matches_state_and_wallet_operational() {
             Some(online_b),
             None,
             Assignment::Fungible(send_amount),
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
