@@ -4,7 +4,7 @@
 
 use super::*;
 
-const HUB_OPS_DIR: &str = "hub_ops";
+pub(crate) const HUB_OPS_DIR: &str = "hub_ops";
 
 // BIP-341 NUMS H point (0250929b74...) with 32-zero chain code, formatted as a BIP-32 xpub.
 // BIP-388 requires every key in a tr() policy to be a derivable @i/** reference, so a
@@ -281,6 +281,11 @@ impl WalletOnline for MultisigWallet {
         false
     }
 
+    // every cosigner ends an operation, which another one may have failed in the meantime
+    fn shares_operations(&self) -> bool {
+        true
+    }
+
     // every cosigner downloads the consignment from the recipient proxy
     fn releases_received_transfer_data(&self) -> bool {
         false
@@ -393,6 +398,7 @@ struct ReceiveMetadata {
     seed: String,
     #[serde(default)]
     retention_deadline: Option<i64>,
+    receive_amount_policy: ReceiveAmountPolicy,
 }
 
 /// Operations for multisig wallets.
@@ -1060,6 +1066,8 @@ enum PostData {
 impl MultisigWallet {
     /// Create a new RGB multisig wallet based on the provided [`WalletData`] and
     /// [`MultisigKeys`].
+    ///
+    /// Returns [`Error::WalletAlreadyOpen`] if another instance owns the directory.
     pub fn new(wallet_data: WalletData, keys: MultisigKeys) -> Result<Self, Error> {
         // cosigners derive addresses through the hub, which can't reuse them
         if wallet_data.address_reuse_vanilla || wallet_data.address_reuse_colored_auto {
@@ -1071,13 +1079,18 @@ impl MultisigWallet {
 
         // wallet keys
         let descs = keys.build_descriptors(wdata.bitcoin_network)?;
+        if wdata.max_allocations_per_utxo == 0 {
+            return Err(Error::NoMaxAllocationsPerUtxo);
+        }
 
         // wallet directory and file logging setup
         let fingerprint = hash_bytes_hex(format!("{}|{}", descs.colored, descs.vanilla).as_bytes())
             [..8]
             .to_string();
-        let (wallet_dir, logger, _logger_guard) = setup_new_wallet(&wallet_data, &fingerprint)?;
-        fs::create_dir_all(wallet_dir.join(HUB_OPS_DIR))?;
+        let (wallet_dir, directory_lock) =
+            lock_wallet_dir(&wallet_data.data_dir, &fingerprint, true)?;
+        let (logger, _logger_guard) = setup_new_wallet(&wallet_data, &wallet_dir)?;
+        create_dir_synced(&wallet_dir.join(HUB_OPS_DIR))?;
 
         // setup rgb-lib DB
         let database = setup_db(&wallet_dir)?;
@@ -1117,6 +1130,7 @@ impl MultisigWallet {
                 online_data: None,
                 #[cfg(feature = "vss")]
                 vss_client: None,
+                _directory_lock: directory_lock,
             },
             keys,
         })
@@ -1234,7 +1248,7 @@ impl MultisigWallet {
         files: &[FileResponse],
     ) -> Result<(), Error> {
         let transfer_dir = self.get_transfer_dir(txid);
-        fs::create_dir_all(&transfer_dir)?;
+        create_dir_synced(&transfer_dir)?;
         let batch_transfer = InfoBatchTransfer::extract_from_files(files)?;
         let batch_data_str = serde_json::to_string(&batch_transfer).expect("serializable");
         atomic_write(
@@ -1536,6 +1550,7 @@ impl MultisigWallet {
         online: Online,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
@@ -1555,6 +1570,7 @@ impl MultisigWallet {
             Some(online),
             asset_id,
             assignment,
+            receive_amount_policy,
             expiration_timestamp as i64,
             transport_endpoints,
             recipient_type,
@@ -1573,6 +1589,7 @@ impl MultisigWallet {
             secret_seal: receive_data_internal.blind_seal,
             seed: hex::encode(&receive_data_internal.operation_secret_key),
             retention_deadline: receive_data_internal.retention_deadline,
+            receive_amount_policy,
         };
         let metadata_json = serde_json::to_vec(&receive_metadata).expect("serializable");
         let files = vec![(FileType::OperationData, FileSource::Bytes(metadata_json))];
@@ -1607,10 +1624,12 @@ impl MultisigWallet {
     /// resulting [`ReceiveData`].
     ///
     /// An optional asset ID can be specified, which will be embedded in the invoice, resulting in
-    /// the refusal of the transfer is the asset doesn't match.
+    /// the refusal of the transfer if the asset doesn't match.
     ///
-    /// An optional amount can be specified, which will be embedded in the invoice. It will not be
-    /// checked when accepting the transfer.
+    /// An optional amount can be specified, which will be embedded in the invoice. The received
+    /// amount is checked according to the `receive_amount_policy` (see [`ReceiveAmountPolicy`]).
+    /// Received assignments of a type other than the requested one are refused (unless
+    /// [`Assignment::Any`] is requested).
     ///
     /// A UTXO holds at most one mint right of an asset: an invoice requesting one
     /// ([`Assignment::MintRight`]) blinds a UTXO that doesn't hold one and isn't due to receive
@@ -1622,9 +1641,9 @@ impl MultisigWallet {
     /// refused.
     ///
     /// Each endpoint in the provided `transport_endpoints` list will be used as RGB data exchange
-    /// medium. The list needs to contain at least 1 endpoint and a maximum of 3. Strings
-    /// specifying invalid endpoints and duplicate ones will cause an error to be raised. A valid
-    /// endpoint string encodes an
+    /// medium. The list needs to contain exactly 1 endpoint, as each proxy enforces the invoice
+    /// quota on its own. Strings specifying invalid endpoints will cause an error to be raised. A
+    /// valid endpoint string encodes an
     /// [`RgbTransport`](https://docs.rs/rgb-invoicing/latest/rgbinvoice/enum.RgbTransport.html).
     /// At the moment the only supported variant is JsonRpc (e.g. `rpc://127.0.0.1` or
     /// `rpcs://example.com`). The out-of-band exchange (requested with an empty list) is not
@@ -1638,6 +1657,7 @@ impl MultisigWallet {
         online: Online,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
@@ -1655,6 +1675,7 @@ impl MultisigWallet {
             online,
             asset_id,
             assignment,
+            receive_amount_policy,
             expiration_timestamp,
             transport_endpoints,
             min_confirmations,
@@ -1670,19 +1691,21 @@ impl MultisigWallet {
     /// resulting [`ReceiveData`].
     ///
     /// An optional asset ID can be specified, which will be embedded in the invoice, resulting in
-    /// the refusal of the transfer is the asset doesn't match.
+    /// the refusal of the transfer if the asset doesn't match.
     ///
-    /// An optional amount can be specified, which will be embedded in the invoice. It will not be
-    /// checked when accepting the transfer.
+    /// An optional amount can be specified, which will be embedded in the invoice. The received
+    /// amount is checked according to the `receive_amount_policy` (see [`ReceiveAmountPolicy`]).
+    /// Received assignments of a type other than the requested one are refused (unless
+    /// [`Assignment::Any`] is requested).
     ///
     /// An expiration UTC timestamp must be specified, which will set the expiration of the
     /// invoice and the transfer. An expiration more than [`MAX_EXPIRATION_SECS`] in the future is
     /// refused.
     ///
     /// Each endpoint in the provided `transport_endpoints` list will be used as RGB data exchange
-    /// medium. The list needs to contain at least 1 endpoint and a maximum of 3. Strings
-    /// specifying invalid endpoints and duplicate ones will cause an error to be raised. A valid
-    /// endpoint string encodes an
+    /// medium. The list needs to contain exactly 1 endpoint, as each proxy enforces the invoice
+    /// quota on its own. Strings specifying invalid endpoints will cause an error to be raised. A
+    /// valid endpoint string encodes an
     /// [`RgbTransport`](https://docs.rs/rgb-invoicing/latest/rgbinvoice/enum.RgbTransport.html).
     /// At the moment the only supported variant is JsonRpc (e.g. `rpc://127.0.0.1` or
     /// `rpcs://example.com`). The out-of-band exchange (requested with an empty list) is not
@@ -1696,6 +1719,7 @@ impl MultisigWallet {
         online: Online,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
@@ -1713,6 +1737,7 @@ impl MultisigWallet {
             online,
             asset_id,
             assignment,
+            receive_amount_policy,
             expiration_timestamp,
             transport_endpoints,
             min_confirmations,
@@ -1749,6 +1774,7 @@ impl MultisigWallet {
         let asset_id = contract_id.to_string();
         let contract_path = self.get_issue_consignment_path(&asset_id);
         fs::rename(&consignment_file.filepath, &contract_path)?;
+        sync_dir(self.wallet_dir().join(ASSETS_DIR))?;
 
         // handle media files, if any
         let media_files = files
@@ -1781,6 +1807,10 @@ impl MultisigWallet {
             if !media_path.exists() {
                 fs::rename(&media_file.filepath, media_path)?;
             }
+        }
+        // a retry must sync entries left behind by a successful rename followed by a failed sync
+        if !attachment_digests.is_empty() {
+            sync_dir(&media_dir)?;
         }
 
         let asset_data = self.extract_asset_data(
@@ -1894,6 +1924,7 @@ impl MultisigWallet {
         let receive_data_internal = ReceiveDataInternal {
             asset_id: invoice_data.asset_id.clone(),
             detected_assignment: invoice_data.assignment.clone(),
+            receive_amount_policy: receive_metadata.receive_amount_policy,
             invoice_string: receive_metadata.invoice.clone(),
             recipient_id: invoice_data.recipient_id.clone(),
             endpoints,
@@ -1918,6 +1949,7 @@ impl MultisigWallet {
             invoice_deadline: None,
             receive_dir: None,
             address,
+            #[cfg(feature = "_online")]
             earlier_receives_to_share: vec![],
         };
         let batch_transfer_idx =

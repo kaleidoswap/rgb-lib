@@ -66,8 +66,8 @@ pub use singlesig::{SinglesigKeys, Wallet};
 
 pub(crate) use backup::WalletBackup;
 pub(crate) use core::{
-    ASSETS_DIR, MEDIA_DIR, NUM_KNOWN_SCHEMAS, WalletCore, WalletInternals, WalletManifest,
-    db_exists, setup_bdk, setup_db, setup_new_wallet, setup_rgb,
+    ASSETS_DIR, MEDIA_DIR, NUM_KNOWN_SCHEMAS, WALLET_LOCK_FILE, WalletCore, WalletInternals,
+    WalletManifest, db_exists, lock_wallet_dir, setup_bdk, setup_db, setup_new_wallet, setup_rgb,
 };
 #[cfg(feature = "_online")]
 pub use core::{SyncKeychain, SyncOptions, SyncStrategy};
@@ -157,6 +157,13 @@ pub(crate) const MIN_SENDER_RETENTION_GRACE_SECS: u32 = 86400;
 /// differences (see `v1.0-changes-spec.md` 6.4).
 #[cfg(feature = "_online")]
 pub(crate) const CONFIRMATION_MARGIN_SECS: u32 = 86400;
+
+/// How long a fast sync keeps querying the SPKs paid by a TX the BDK wallet dropped, as it was
+/// replaced or evicted before confirming, to see the TX again if the indexer reports it again:
+/// the default time a Bitcoin Core node keeps a TX in its mempool. A TX reported again later is
+/// seen by a full sync.
+#[cfg(any(feature = "electrum", feature = "esplora"))]
+pub(crate) const DROPPED_TX_WATCH_SECS: u64 = 14 * 24 * 60 * 60;
 
 /// Maximum proof of work difficulty (leading zero bits) the wallet accepts to compute when posting
 /// a consignment; a proxy requiring more cannot be used to create transfers.

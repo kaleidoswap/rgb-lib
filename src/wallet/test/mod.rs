@@ -3,7 +3,13 @@ use std::ffi::OsString;
 #[cfg(all(feature = "electrum", feature = "rgb_fs_store_migration"))]
 use std::fs::File;
 #[cfg(feature = "electrum")]
+use std::net::{Shutdown, SocketAddr, TcpStream};
+#[cfg(feature = "electrum")]
 use std::sync::atomic::{AtomicU64, AtomicUsize};
+#[cfg(feature = "electrum")]
+use std::thread::JoinHandle;
+#[cfg(feature = "electrum")]
+use std::time::SystemTime;
 #[cfg(feature = "_online")]
 use std::{
     process::{Command, Stdio},
@@ -22,15 +28,16 @@ use bdk_wallet::bitcoin::Denomination;
 use bdk_wallet::descriptor::ExtendedDescriptor;
 #[cfg(feature = "electrum")]
 use biscuit_auth::{KeyPair, builder::date, macros::*};
-#[cfg(feature = "electrum")]
-use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
 #[cfg(feature = "electrum")]
 use regex::RegexSet;
-#[cfg(feature = "electrum")]
-use rgbstd::stl::{EmbeddedMedia as RgbEmbeddedMedia, ProofOfReserves as RgbProofOfReserves};
 #[cfg(feature = "_online")]
 use rgbstd::{Assign, RevealedValue, TypedAssigns};
+#[cfg(feature = "electrum")]
+use rgbstd::{
+    rgbcore::commit_verify::mpc::MerkleBlock,
+    stl::{EmbeddedMedia as RgbEmbeddedMedia, ProofOfReserves as RgbProofOfReserves},
+};
 use serde_json::Value;
 use serial_test::parallel;
 #[cfg(feature = "_online")]
@@ -46,6 +53,8 @@ use crate::encryption::ENC_VERSION;
 use crate::keys::Keys;
 #[cfg(all(feature = "electrum", feature = "rgb_fs_store_migration"))]
 use crate::keys::restore_keys;
+#[cfg(unix)]
+use crate::wallet::multisig::HUB_OPS_DIR;
 #[cfg(feature = "_online")]
 use crate::wallet::online::*;
 #[cfg(feature = "electrum")]
@@ -154,6 +163,9 @@ const BITCOIND_PASSWORD: &str = "default_password";
 const ELECTRUM_URL: &str = "127.0.0.1:50001";
 #[cfg(feature = "electrum")]
 const ELECTRUM_2_URL: &str = "127.0.0.1:50002";
+// its node relays blocks only, so it never reports the unconfirmed TXs of the other indexers
+#[cfg(feature = "electrum")]
+const ELECTRUM_BLOCKSONLY_URL: &str = "127.0.0.1:50006";
 #[cfg(feature = "electrum")]
 const ELECTRUM_BLOCKSTREAM_URL: &str = "127.0.0.1:50003";
 #[cfg(feature = "electrum")]
@@ -271,6 +283,7 @@ thread_local! {
     pub(crate) static MOCK_HUB_ACCEPT_PENDING: RefCell<Option<()>> = const { RefCell::new(None) };
     pub(crate) static MOCK_ACCEPT_MULTIPLE_ALLOCATIONS: RefCell<bool> = const { RefCell::new(false) };
     pub(crate) static MOCK_MAX_UTXO_ASSET_ALLOCATIONS: RefCell<Option<usize>> = const { RefCell::new(None) };
+    pub(crate) static MOCK_MAX_TRANSPORT_ENDPOINTS: RefCell<Option<usize>> = const { RefCell::new(None) };
     pub(crate) static MOCK_CLOCK_SKEW_MARGIN: RefCell<Option<u32>> = const { RefCell::new(None) };
     pub(crate) static MOCK_RETENTION_GRACE: RefCell<Option<u32>> = const { RefCell::new(None) };
     pub(crate) static MOCK_MIN_RETENTION_GRACE: RefCell<Option<u32>> = const { RefCell::new(None) };
@@ -279,6 +292,7 @@ thread_local! {
     pub(crate) static MOCK_MINT_KEPT_AMOUNT: RefCell<Option<u64>> = const { RefCell::new(None) };
     pub(crate) static MOCK_GET_CONSIGNMENT_FAILURES: RefCell<u32> = const { RefCell::new(0) };
     pub(crate) static MOCK_TRANSFER_DELETE_FAILURES: RefCell<u32> = const { RefCell::new(0) };
+    pub(crate) static MOCK_BROADCAST_FAILURES: RefCell<u32> = const { RefCell::new(0) };
 }
 
 #[cfg(feature = "_online")]
@@ -648,6 +662,12 @@ pub fn mock_max_utxo_asset_allocations() -> Option<usize> {
     MOCK_MAX_UTXO_ASSET_ALLOCATIONS.with_borrow(|m| *m)
 }
 
+/// Maximum number of transport endpoints to use instead of `MAX_TRANSPORT_ENDPOINTS`, if set.
+#[cfg(feature = "_online")]
+pub fn mock_max_transport_endpoints() -> Option<usize> {
+    MOCK_MAX_TRANSPORT_ENDPOINTS.with_borrow(|m| *m)
+}
+
 // simulate a multisig hub where the cosigners haven't decided on a received transfer yet, as a
 // watch-only wallet sees it: the transfer isn't ACKed and keeps waiting for the counterparty
 #[cfg(feature = "_online")]
@@ -683,6 +703,16 @@ pub fn mock_get_consignment_fail() -> bool {
 #[cfg(feature = "_online")]
 pub fn mock_transfer_delete_fail() -> bool {
     MOCK_TRANSFER_DELETE_FAILURES.with_borrow_mut(|n| {
+        let fail = *n > 0;
+        *n = n.saturating_sub(1);
+        fail
+    })
+}
+
+// simulate a broadcast failing with an error that is not a fee error, for the number of times set
+#[cfg(feature = "_online")]
+pub fn mock_broadcast_fail() -> bool {
+    MOCK_BROADCAST_FAILURES.with_borrow_mut(|n| {
         let fail = *n > 0;
         *n = n.saturating_sub(1);
         fail
@@ -773,7 +803,7 @@ mod link;
 mod list_assets;
 #[cfg(feature = "electrum")]
 mod list_pending_vanilla_txs;
-#[cfg(feature = "electrum")]
+#[cfg(any(feature = "bitcoind", feature = "electrum"))]
 mod list_transactions;
 mod list_transfers;
 #[cfg(feature = "electrum")]

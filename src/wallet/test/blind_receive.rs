@@ -19,6 +19,7 @@ fn success() {
             Some(party.online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             expiration_timestamp,
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -49,6 +50,7 @@ fn success() {
             Some(party.online),
             Some(asset_nia_id.clone()),
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             expiration_timestamp,
             TRANSPORT_ENDPOINTS.clone(),
             min_confirmations,
@@ -73,6 +75,7 @@ fn success() {
             Some(party.online),
             Some(asset_uda_id.clone()),
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -93,6 +96,7 @@ fn success() {
             Some(party.online),
             Some(asset_cfa_id.clone()),
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -115,6 +119,7 @@ fn success() {
             Some(party.online),
             Some(asset_ifa_id.clone()),
             Assignment::Fungible(amount),
+            ReceiveAmountPolicy::Whatever,
             expiration_timestamp,
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -147,6 +152,7 @@ fn success() {
             Some(party.online),
             Some(asset_nia_id.clone()),
             Assignment::Fungible(amount),
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -174,6 +180,7 @@ fn success() {
             Some(party.online),
             None,
             Assignment::Fungible(amount),
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -201,6 +208,7 @@ fn success() {
             Some(party.online),
             Some(asset_nia_id.clone()),
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -225,6 +233,7 @@ fn success() {
             Some(party.online),
             Some(asset_uda_id.clone()),
             Assignment::NonFungible,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -249,6 +258,7 @@ fn success() {
             Some(party.online),
             Some(asset_uda_id.clone()),
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -273,6 +283,7 @@ fn success() {
             Some(party.online),
             Some(asset_ifa_id.clone()),
             Assignment::InflationRight(amount),
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -303,6 +314,7 @@ fn success() {
             Some(party.online),
             Some(asset_bfa_id.clone()),
             Assignment::Fungible(amount),
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -332,6 +344,7 @@ fn success() {
             Some(party.online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -346,11 +359,33 @@ fn success() {
     let transfer = party.get_test_transfer_recipient(&receive_data.recipient_id);
     assert_eq!(transfer.requested_assignment, Some(Assignment::Any));
 
+    // receive amount policy is stored
+    let receive_data = party
+        .wallet
+        .blind_receive(
+            Some(party.online),
+            Some(asset_nia_id.clone()),
+            Assignment::Fungible(amount),
+            ReceiveAmountPolicy::AtLeast,
+            default_rcv_expiration(),
+            TRANSPORT_ENDPOINTS.clone(),
+            MIN_CONFIRMATIONS,
+            None,
+            None,
+        )
+        .unwrap();
+    let transfer = party.get_test_transfer_recipient(&receive_data.recipient_id);
+    assert_eq!(
+        transfer.receive_amount_policy,
+        Some(ReceiveAmountPolicy::AtLeast)
+    );
+
     // invalid assignment: non fungible, IFA schema
     let result = party.wallet.blind_receive(
         Some(party.online),
         Some(asset_ifa_id.clone()),
         Assignment::NonFungible,
+        ReceiveAmountPolicy::Whatever,
         default_rcv_expiration(),
         TRANSPORT_ENDPOINTS.clone(),
         MIN_CONFIRMATIONS,
@@ -363,7 +398,8 @@ fn success() {
     let result = RecipientInfo::new(receive_data.recipient_id);
     assert!(result.is_ok());
 
-    // transport endpoints: multiple endpoints
+    // transport endpoints: multiple endpoints, allowing more than the limit
+    MOCK_MAX_TRANSPORT_ENDPOINTS.replace(Some(3));
     let transport_endpoints = vec![
         format!("rpc://{}", "127.0.0.1:3000/json-rpc"),
         format!("rpc://{}", "127.0.0.1:3001/json-rpc"),
@@ -373,12 +409,14 @@ fn success() {
         Some(party.online),
         None,
         Assignment::Any,
+        ReceiveAmountPolicy::Whatever,
         default_rcv_expiration(),
         transport_endpoints.clone(),
         MIN_CONFIRMATIONS,
         None,
         None,
     );
+    MOCK_MAX_TRANSPORT_ENDPOINTS.replace(None);
     assert!(result.is_ok());
     let transfer = party.get_test_transfer_recipient(&result.unwrap().recipient_id);
     let tte_data = party.db_transfer_transport_endpoints_data(transfer.idx);
@@ -397,11 +435,20 @@ fn schema_assignment_combinations() {
 
     check_receive_schema_assignment_combinations(
         &mut party,
-        |w, online, asset_id, assignment, expiration, endpoints, min_confirmations, encryption| {
+        |w,
+         online,
+         asset_id,
+         assignment,
+         receive_amount_policy,
+         expiration,
+         endpoints,
+         min_confirmations,
+         encryption| {
             w.blind_receive(
                 online,
                 asset_id,
                 assignment,
+                receive_amount_policy,
                 expiration,
                 endpoints,
                 min_confirmations,
@@ -524,6 +571,7 @@ fn fail() {
             Some(online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             transport_endpoints,
             MIN_CONFIRMATIONS,
@@ -540,6 +588,20 @@ fn fail() {
     let result = party.blind_receive_result();
     assert!(matches!(result, Err(Error::InsufficientAllocationSlots)));
 
+    // an Exact policy on an invoice without an amount is refused before a UTXO is picked
+    let result = party.wallet.blind_receive(
+        Some(party.online),
+        None,
+        Assignment::Any,
+        ReceiveAmountPolicy::Exact,
+        default_rcv_expiration(),
+        TRANSPORT_ENDPOINTS.clone(),
+        MIN_CONFIRMATIONS,
+        None,
+        None,
+    );
+    assert_matches!(result, Err(Error::NoReceiveAmount));
+
     // invalid recipient ID
     let result = RecipientInfo::new(s!("invalid"));
     assert!(matches!(result, Err(Error::InvalidRecipientID)));
@@ -555,6 +617,7 @@ fn fail() {
             Some(party.online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             (now().unix_timestamp() - 1) as u64,
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -571,6 +634,7 @@ fn fail() {
             Some(party.online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             (now().unix_timestamp() + i64::from(MAX_EXPIRATION_SECS) + 1) as u64,
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -587,6 +651,7 @@ fn fail() {
             Some(party.online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             (now().unix_timestamp() + 60 * 60 * 24 * 31) as u64,
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -601,6 +666,7 @@ fn fail() {
         Some(party.online),
         Some(s!("rgb1inexistent")),
         Assignment::Any,
+        ReceiveAmountPolicy::Whatever,
         default_rcv_expiration(),
         TRANSPORT_ENDPOINTS.clone(),
         MIN_CONFIRMATIONS,
@@ -655,6 +721,18 @@ fn fail() {
             if m == "transport endpoints cannot be empty strings"
     ));
 
+    // transport endpoints: more than 1
+    let transport_endpoints = vec![format!("rpc://{PROXY_HOST}"), PROXY_ENDPOINT_AUTH.clone()];
+    let result = blind_receive_withte(&mut party.wallet, party.online, transport_endpoints);
+    let msg = s!("library supports at max 1 transport endpoints");
+    assert!(matches!(
+        result,
+        Err(Error::InvalidTransportEndpoints { details: m }) if m == msg
+    ));
+
+    // more transport endpoints than allowed, to check the limit and the duplicates check
+    MOCK_MAX_TRANSPORT_ENDPOINTS.replace(Some(3));
+
     // transport endpoints: too many endpoints
     let transport_endpoints = vec![
         "rpc://127.0.0.1:3000/json-rpc".to_string(),
@@ -663,7 +741,7 @@ fn fail() {
         "rpc://127.0.0.1:3003/json-rpc".to_string(),
     ];
     let result = blind_receive_withte(&mut party.wallet, party.online, transport_endpoints);
-    let msg = format!("library supports at max {MAX_TRANSPORT_ENDPOINTS} transport endpoints");
+    let msg = s!("library supports at max 3 transport endpoints");
     assert!(matches!(
         result,
         Err(Error::InvalidTransportEndpoints { details: m }) if m == msg
@@ -681,6 +759,7 @@ fn fail() {
         result,
         Err(Error::InvalidTransportEndpoints { details: m }) if m == msg
     ));
+    MOCK_MAX_TRANSPORT_ENDPOINTS.replace(None);
 
     // invoice: unsupported layer 1
     println!("setting MOCK_CHAIN_NET");
@@ -711,6 +790,7 @@ fn wrong_asset_fail() {
             Some(party_1.online),
             Some(asset_a.asset_id),
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             TRANSPORT_ENDPOINTS.clone(),
             MIN_CONFIRMATIONS,
@@ -803,6 +883,7 @@ fn proxy_auth() {
         Some(rcv_party.online),
         None,
         Assignment::Any,
+        ReceiveAmountPolicy::Whatever,
         default_rcv_expiration(),
         transport_endpoints.clone(),
         MIN_CONFIRMATIONS,
@@ -822,6 +903,7 @@ fn proxy_auth() {
         Some(rcv_party.online),
         None,
         Assignment::Any,
+        ReceiveAmountPolicy::Whatever,
         default_rcv_expiration(),
         transport_endpoints.clone(),
         MIN_CONFIRMATIONS,
@@ -1284,6 +1366,7 @@ fn proxy_draining() {
         Some(rcv_party.online),
         None,
         Assignment::Any,
+        ReceiveAmountPolicy::Whatever,
         default_rcv_expiration(),
         vec![draining_endpoint.clone()],
         MIN_CONFIRMATIONS,
@@ -1293,6 +1376,7 @@ fn proxy_draining() {
     assert_matches!(result, Err(Error::ProxyDraining));
 
     // a draining proxy is skipped, the invoice is reserved on the other ones
+    MOCK_MAX_TRANSPORT_ENDPOINTS.replace(Some(2));
     let receive_data = rcv_party
         .blind_receive_with_endpoints(None, vec![draining_endpoint, PROXY_ENDPOINT.clone()]);
     assert!(rcv_party.check_test_transfer_status_recipient(

@@ -44,7 +44,7 @@ impl JsonRpcError {
     }
 
     /// The error message, followed by the offending fields (`data.fields`) when reported.
-    fn details(&self) -> String {
+    pub(crate) fn details(&self) -> String {
         let fields: Vec<&str> = self
             .data
             .as_ref()
@@ -154,7 +154,10 @@ pub struct PostAckResponse {
 pub(crate) struct GetAckResponse {
     // transfers that have not been responded to yet (pending) are absent from both maps
     pub(crate) acks: HashMap<String, bool>,
-    pub(crate) signatures: HashMap<String, String>,
+    // tolerant to a missing or null map and to null entries, so that an ACK served with no
+    // signature is handled as such instead of failing the deserialization of the whole response
+    #[serde(default)]
+    pub(crate) signatures: Option<HashMap<String, Option<String>>>,
 }
 
 /// Per-transfer data registered with `ack.prepare`, whose signed TX travels in the uploaded file.
@@ -443,6 +446,23 @@ impl ProxyClient {
         params_json: String,
         file: multipart::Part,
     ) -> Result<JsonRpcResponse<R>, Error> {
+        self.call_multipart_tracked(method, params_json, file, &mut false)
+    }
+
+    /// Same as [`call_multipart`](Self::call_multipart), setting `maybe_received` if the proxy
+    /// may have received the request, i.e. unless the connection to it could not be established.
+    /// This doesn't depend on what the proxy answers, which a malicious one can make up.
+    ///
+    /// The blocking client sends the streamed body concurrently with the request, so a refused
+    /// connection can surface as the error of the body being dropped instead of as a connection
+    /// one: `maybe_received` can then be set even if the proxy wasn't reached, which is safe.
+    fn call_multipart_tracked<R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params_json: String,
+        file: multipart::Part,
+        maybe_received: &mut bool,
+    ) -> Result<JsonRpcResponse<R>, Error> {
         let form = multipart::Form::new()
             .text("method", method.to_string())
             .text("jsonrpc", "2.0")
@@ -453,9 +473,16 @@ impl ProxyClient {
             .post(&self.base_url)
             .multipart(form)
             .send()
-            .map_err(Self::req_err)?
-            .json::<JsonRpcResponse<R>>()
-            .map_err(Self::req_err)
+            .map_err(|e| {
+                if !e.is_connect() {
+                    *maybe_received = true;
+                }
+                Self::req_err(e)
+            })
+            .and_then(|res| {
+                *maybe_received = true;
+                res.json::<JsonRpcResponse<R>>().map_err(Self::req_err)
+            })
     }
 
     pub(crate) fn get_info(&self) -> Result<JsonRpcResponse<ServerInfoResponse>, Error> {
@@ -506,12 +533,15 @@ impl ProxyClient {
         )
     }
 
+    /// Post a consignment, setting `maybe_received` if the proxy may have received the request
+    /// (whatever the outcome of the call).
     pub(crate) fn post_consignment<P: AsRef<Path>>(
         &self,
         data: &PostConsignmentData,
         consignment_path: P,
         pow_timestamp: &str,
         pow_nonce: &str,
+        maybe_received: &mut bool,
     ) -> Result<JsonRpcResponse<bool>, Error> {
         let file_size = Self::file_size(consignment_path.as_ref())?;
         let params = serde_json::to_string(&PostConsignmentParams {
@@ -521,10 +551,11 @@ impl ProxyClient {
             pow_nonce: pow_nonce.to_string(),
         })
         .expect("serializable");
-        self.call_multipart(
+        self.call_multipart_tracked(
             "consignment.post",
             params,
             multipart::Part::file(consignment_path)?,
+            maybe_received,
         )
     }
 
@@ -696,6 +727,36 @@ impl ProxyClient {
 mod tests {
     use super::*;
 
+    // an ACK served with no signature must deserialize, whatever the way it's left out, for the
+    // caller to handle it as such
+    #[test]
+    fn get_ack_response_missing_signatures() {
+        let parse = |signatures: &str| -> GetAckResponse {
+            serde_json::from_str(&format!(r#"{{"acks":{{"tid":true}}{signatures}}}"#)).unwrap()
+        };
+
+        // signature provided
+        let res = parse(r#","signatures":{"tid":"00"}"#);
+        assert_eq!(res.acks.get("tid"), Some(&true));
+        assert_eq!(res.signatures.unwrap().get("tid"), Some(&Some(s!("00"))));
+
+        // entry missing from the map
+        let res = parse(r#","signatures":{}"#);
+        assert!(res.signatures.unwrap().is_empty());
+
+        // null entry
+        let res = parse(r#","signatures":{"tid":null}"#);
+        assert_eq!(res.signatures.unwrap().get("tid"), Some(&None));
+
+        // null map
+        let res = parse(r#","signatures":null"#);
+        assert!(res.signatures.is_none());
+
+        // key absent
+        let res = parse("");
+        assert!(res.signatures.is_none());
+    }
+
     fn assert_proxy_errors<T: std::fmt::Debug, F: Fn(&ProxyClient) -> Result<T, Error>>(f: F) {
         // network error
         let client = ProxyClient::new("http://127.0.0.1:1").unwrap();
@@ -866,6 +927,50 @@ mod tests {
     }
 
     #[test]
+    fn post_consignment_tracks_reception() {
+        let tmp_path = tempfile::NamedTempFile::new().unwrap();
+        let data = PostConsignmentData {
+            invoice_id: s!("iid"),
+            transfer_id: s!("123"),
+            sender_transport_endpoint: s!("rpc://x"),
+            sender_pk: s!("pk"),
+            consignment_hash: s!("h"),
+            batch: false,
+            signature: s!("00"),
+        };
+        let post = |url: &str| {
+            let mut maybe_received = false;
+            let res = ProxyClient::new(url).unwrap().post_consignment(
+                &data,
+                tmp_path.path(),
+                "999",
+                "0",
+                &mut maybe_received,
+            );
+            (res.is_ok(), maybe_received)
+        };
+
+        // the connection cannot be established: the request fails, possibly flagged as received
+        // since the refused connection can surface as an error sending the streamed body
+        assert!(!post("http://127.0.0.1:1").0);
+
+        // the proxy answers, whatever it answers: the request was received
+        let mut server = mockito::Server::new();
+        for (body, parsed) in [
+            ("not json", false),
+            (r#"{"jsonrpc":"2.0","id":null,"result":true}"#, true),
+            (
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-111,"message":"Invoice expired"}}"#,
+                true,
+            ),
+        ] {
+            let mock = server.mock("POST", "/").with_body(body).create();
+            assert_eq!(post(&server.url()), (parsed, true), "{body}");
+            mock.remove();
+        }
+    }
+
+    #[test]
     fn get_consignment_error() {
         assert_proxy_errors(|c| c.get_consignment("123"));
     }
@@ -902,7 +1007,7 @@ mod tests {
             batch: false,
             signature: s!("00"),
         };
-        assert_proxy_errors(|c| c.post_consignment(&data, tmp_path.path(), "999", "0"));
+        assert_proxy_errors(|c| c.post_consignment(&data, tmp_path.path(), "999", "0", &mut false));
     }
 
     #[test]

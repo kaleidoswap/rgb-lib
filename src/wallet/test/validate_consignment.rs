@@ -54,6 +54,66 @@ fn success() {
     );
     assert!(validation.warnings.is_empty());
 
+    // the consignment is for the expected contract
+    let validation = validate_consignment(
+        &consignment_path,
+        &electrum_indexer_config(),
+        &HashMap::new(),
+        None,
+        &ValidationOptions {
+            expected_asset_id: Some(asset.asset_id.clone()),
+            ..validation_options(Some(&txid))
+        },
+    )
+    .unwrap();
+    assert_eq!(validation.asset_id, asset.asset_id);
+    // the consignment is not inspected unless requested
+    assert_eq!(validation.inspection, None);
+
+    // the validated consignment is inspected when requested
+    let validate_inspecting =
+        |consignment_path: &str, bundle_filter: BundleFilter, offchain_txid: Option<&str>| {
+            validate_consignment(
+                consignment_path,
+                &electrum_indexer_config(),
+                &HashMap::new(),
+                None,
+                &ValidationOptions {
+                    inspect: Some(bundle_filter),
+                    ..validation_options(offchain_txid)
+                },
+            )
+        };
+    let inspection =
+        inspect_consignment(consignment_path.clone(), BundleFilter::Terminals).unwrap();
+    assert_eq!(inspection.witnesses.len(), 1);
+    assert_eq!(inspection.witnesses[0].txid, txid);
+    for bundle_filter in [
+        BundleFilter::All,
+        BundleFilter::Terminals,
+        BundleFilter::Witness(txid.clone()),
+    ] {
+        let validation =
+            validate_inspecting(&consignment_path, bundle_filter, Some(&txid)).unwrap();
+        assert_eq!(validation.inspection.as_ref(), Some(&inspection));
+        // the validation checked the transitions against the schema of the asset, the inspection
+        // didn't, so it doesn't report them as checked, as the one of a fascia would
+        let witness = &validation.inspection.unwrap().witnesses[0];
+        assert_eq!(witness.operations[0].checked_schema, None);
+        assert!(witness.has_unchecked_operations());
+    }
+    // an invalid consignment is reported as such, whatever the inspection would report
+    let result = validate_inspecting(&consignment_path, BundleFilter::Terminals, None);
+    assert_matches!(result, Err(Error::ConsignmentValidationFailed { .. }));
+    // a witness to inspect that is invalid or that the consignment doesn't have is refused before
+    // resolving any witness, so before the consignment is found to be invalid
+    let bundle_filter = BundleFilter::Witness("invalid".to_string());
+    let result = validate_inspecting(&consignment_path, bundle_filter, None);
+    assert_matches!(result, Err(Error::InvalidTxid));
+    let bundle_filter = BundleFilter::Witness("00".repeat(32));
+    let result = validate_inspecting(&consignment_path, bundle_filter, None);
+    assert_matches!(result, Err(Error::RgbInspection { details: d }) if d.contains("not found"));
+
     // an unconfirmed witness is reported when confirmations are requested
     let validation = validate_test_consignment(&consignment_path, Some(&txid), Some(1)).unwrap();
     assert!(validation.safe_height.is_some());
@@ -88,6 +148,12 @@ fn success() {
     assert!(validation.warnings.is_empty());
     // it has no witness, so no offchain TXID can match one
     let contract_path = contract_file.path().to_string_lossy().to_string();
+    // and its inspection only reports the asset
+    let validation = validate_inspecting(&contract_path, BundleFilter::All, None).unwrap();
+    let contract_inspection = validation.inspection.unwrap();
+    assert!(!contract_inspection.is_transfer);
+    assert_eq!(contract_inspection.genesis, inspection.genesis);
+    assert!(contract_inspection.witnesses.is_empty());
     let result = validate_test_consignment(&contract_path, Some(&txid), None);
     assert_matches!(result, Err(Error::OffchainTxidNotFound { txid: t }) if t == txid);
 
@@ -120,7 +186,11 @@ fn success() {
     let witness = &validation.witnesses[0];
     assert_eq!(witness.txid, txid);
     assert!(!witness.from_consignment);
-    assert_matches!(witness.status, WitnessValidationStatus::Mined { height, .. } if height <= safe_height);
+    // the witness carries no SPV proof, so the header of its block isn't fetched
+    assert_matches!(
+        witness.status,
+        WitnessValidationStatus::Mined { height, block_hash: None, .. } if height <= safe_height
+    );
     assert!(validation.warnings.is_empty());
 
     // a mined witness is safe with 0 confirmations requested
@@ -211,6 +281,33 @@ fn fail() {
     let result = validate_test_consignment(&consignment_path, Some(&unknown_txid), None);
     assert_matches!(result, Err(Error::OffchainTxidNotFound { txid: t }) if t == unknown_txid);
 
+    // invalid expected contract ID
+    let result = validate_consignment(
+        &consignment_path,
+        &electrum_indexer_config(),
+        &HashMap::new(),
+        None,
+        &ValidationOptions {
+            expected_asset_id: Some(s!("invalid")),
+            ..validation_options(Some(&txid))
+        },
+    );
+    assert_matches!(result, Err(Error::InvalidContractId { contract_id }) if contract_id == "invalid");
+
+    // consignment not for the expected contract
+    let other_asset = party.issue_asset_nia(None);
+    let result = validate_consignment(
+        &consignment_path,
+        &electrum_indexer_config(),
+        &HashMap::new(),
+        None,
+        &ValidationOptions {
+            expected_asset_id: Some(other_asset.asset_id.clone()),
+            ..validation_options(Some(&txid))
+        },
+    );
+    assert_matches!(result, Err(Error::AssetIdMismatch { expected, actual }) if expected == other_asset.asset_id && actual == asset.asset_id);
+
     // indexer for another network
     let result = validate_consignment(
         &consignment_path,
@@ -248,6 +345,7 @@ fn with_resolver() {
 
     struct MockResolver {
         witness: Option<(BdkTransaction, WitnessOrd)>,
+        header: Option<BlockHeader>,
         chain_net_ok: bool,
     }
     impl ResolveWitness for MockResolver {
@@ -256,6 +354,9 @@ fn with_resolver() {
                 Some((tx, ord)) => WitnessStatus::Resolved(tx.clone(), *ord),
                 None => WitnessStatus::Unresolved,
             })
+        }
+        fn get_block_header(&self, _: NonZeroU32) -> Result<BlockHeader, WitnessResolverError> {
+            self.header.ok_or(WitnessResolverError::NotSupported)
         }
         fn check_chain_net(&self, _: ChainNet) -> Result<(), WitnessResolverError> {
             if self.chain_net_ok {
@@ -307,6 +408,7 @@ fn with_resolver() {
     // a witness unknown to the resolver needs to be taken from the consignment
     let resolver = MockResolver {
         witness: None,
+        header: None,
         chain_net_ok: true,
     };
     let result = validate_with(&resolver, None, None);
@@ -328,7 +430,8 @@ fn with_resolver() {
     // a witness mined above the safe height is reported
     let pos = WitnessPos::bitcoin(NonZeroU32::new(100).unwrap(), now().unix_timestamp()).unwrap();
     let resolver = MockResolver {
-        witness: Some((witness_tx, WitnessOrd::Mined(pos))),
+        witness: Some((witness_tx.clone(), WitnessOrd::Mined(pos))),
+        header: None,
         chain_net_ok: true,
     };
     let validation = validate_with(&resolver, None, Some(200)).unwrap();
@@ -340,6 +443,7 @@ fn with_resolver() {
             status: WitnessValidationStatus::Mined {
                 height: 100,
                 timestamp: pos.timestamp(),
+                block_hash: None,
             },
             from_consignment: false,
         }]
@@ -355,9 +459,117 @@ fn with_resolver() {
         }]
     );
 
+    // a witness with an SPV proof is checked against the header of its block, whose hash is then
+    // reported: a block with the witness as its only TX proves it with an empty merkle path
+    let witness_id = RgbTxid::from_str(&txid).unwrap();
+    let mut proven_consignment = consignment.clone();
+    assert!(
+        proven_consignment.modify_bundle(witness_id, |witness_bundle| {
+            witness_bundle.spv_proof = Some(SpvProof {
+                block_height: pos.height(),
+                pos: 0,
+                merkle: Confined::try_from(vec![]).unwrap(),
+            })
+        })
+    );
+    let proven_file = tempfile::NamedTempFile::with_prefix("validate_consignment::").unwrap();
+    proven_consignment.save_file(proven_file.path()).unwrap();
+    let validate_proven_with = |resolver: &MockResolver| {
+        validate_consignment_with_resolver(
+            &proven_file.path().to_string_lossy(),
+            resolver,
+            None,
+            None,
+            None,
+            &validation_options(None),
+        )
+        .unwrap()
+    };
+    // the header of a block with other transactions, which the proof doesn't verify against
+    let mut other_header =
+        BlockHeader::consensus_decode(&mut hex::decode(GENESIS_HEADER_HEX).unwrap().as_slice())
+            .unwrap();
+    let mut header = other_header;
+    header.merkle_root = witness_id.into();
+    let resolver = MockResolver {
+        witness: None,
+        header: Some(header),
+        chain_net_ok: true,
+    };
+    let validation = validate_proven_with(&resolver);
+    assert_eq!(
+        validation.witnesses,
+        vec![ValidatedWitness {
+            txid: txid.clone(),
+            status: WitnessValidationStatus::Mined {
+                height: 100,
+                timestamp: i64::from(header.time),
+                block_hash: Some(header.block_hash().to_string()),
+            },
+            from_consignment: false,
+        }]
+    );
+    assert!(validation.warnings.is_empty());
+
+    // a witness whose proof doesn't verify against the header at its height is looked up, so the
+    // hash of that block isn't reported, not even if the witness is found at its height and time
+    let invalid_spv_proof = |validation: &ConsignmentValidation| {
+        matches!(
+            &validation.warnings[..],
+            [ValidationWarning::InvalidSpvProof { txid: warned, .. }] if *warned == txid
+        )
+    };
+    let resolver = MockResolver {
+        witness: Some((witness_tx.clone(), WitnessOrd::Mined(pos))),
+        header: Some(other_header),
+        chain_net_ok: true,
+    };
+    let validation = validate_proven_with(&resolver);
+    assert_eq!(
+        validation.witnesses[0].status,
+        WitnessValidationStatus::Mined {
+            height: 100,
+            timestamp: pos.timestamp(),
+            block_hash: None,
+        }
+    );
+    assert!(invalid_spv_proof(&validation));
+    other_header.time = u32::try_from(pos.timestamp()).unwrap();
+    let resolver = MockResolver {
+        header: Some(other_header),
+        ..resolver
+    };
+    let validation = validate_proven_with(&resolver);
+    assert_eq!(
+        validation.witnesses[0].status,
+        WitnessValidationStatus::Mined {
+            height: 100,
+            timestamp: pos.timestamp(),
+            block_hash: None,
+        }
+    );
+    assert!(invalid_spv_proof(&validation));
+
+    // a resolver providing no block headers has the witness looked up, with no hash to report
+    let resolver = MockResolver {
+        header: None,
+        ..resolver
+    };
+    let validation = validate_proven_with(&resolver);
+    assert_eq!(
+        validation.witnesses[0].status,
+        WitnessValidationStatus::Mined {
+            height: 100,
+            timestamp: pos.timestamp(),
+            block_hash: None,
+        }
+    );
+    assert!(validation.warnings.is_empty());
+
     // a consignment for another network than the provided one, even with a resolver for it
     let resolver = MockResolver {
         witness: None,
+        header: None,
         chain_net_ok: true,
     };
     let result = validate_consignment_with_resolver(
@@ -376,10 +588,315 @@ fn with_resolver() {
     // a resolver for another network
     let resolver = MockResolver {
         witness: None,
+        header: None,
         chain_net_ok: false,
     };
     let result = validate_with(&resolver, Some(&txid), None);
     assert_matches!(result, Err(Error::Network { .. }));
+}
+
+#[test]
+#[parallel]
+fn competing_headers() {
+    initialize();
+
+    // resolver providing the given headers, one per request (then the last one), and only
+    // knowing the given witness
+    struct MockResolver {
+        witness: (BdkTransaction, WitnessOrd),
+        headers: [BlockHeader; 2],
+        header_requests: Cell<usize>,
+    }
+    impl ResolveWitness for MockResolver {
+        fn resolve_witness(&self, txid: RgbTxid) -> Result<WitnessStatus, WitnessResolverError> {
+            let (tx, ord) = &self.witness;
+            Ok(if tx.compute_txid() == txid {
+                WitnessStatus::Resolved(tx.clone(), *ord)
+            } else {
+                WitnessStatus::Unresolved
+            })
+        }
+        fn get_block_header(&self, _: NonZeroU32) -> Result<BlockHeader, WitnessResolverError> {
+            let request = self.header_requests.replace(self.header_requests.get() + 1);
+            Ok(self.headers[request.min(1)])
+        }
+        fn check_chain_net(&self, _: ChainNet) -> Result<(), WitnessResolverError> {
+            Ok(())
+        }
+    }
+
+    // wallets
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+
+    // a consignment with two witnesses: the one of a first transfer and the one of the transfer
+    // spending what the first one sent
+    let asset = party.issue_asset_nia(None);
+    let receive_data_1 = rcv_party.blind_receive();
+    let txid_1 = send_to_blind_and_settle(
+        &mut party,
+        &mut rcv_party,
+        &asset.asset_id,
+        &receive_data_1,
+        Assignment::Fungible(AMOUNT_SMALL),
+    );
+    let receive_data_2 = party.blind_receive();
+    let recipient_map = blind_recipient_map(
+        &asset.asset_id,
+        &receive_data_2,
+        Assignment::Fungible(AMOUNT_SMALL / 2),
+    );
+    let txid_2 = rcv_party.send(recipient_map, FEE_RATE, None).txid;
+    let consignment_path = rcv_party
+        .wallet
+        .get_send_consignment_path(&asset.asset_id, &txid_2)
+        .to_string_lossy()
+        .to_string();
+
+    // both witnesses carry the proof of being the only TX of the block at the same height, so its
+    // header is requested twice: the first one is proven by any header having it as merkle root,
+    // which never proves the second one, looked up instead
+    let pos = WitnessPos::bitcoin(NonZeroU32::new(100).unwrap(), now().unix_timestamp()).unwrap();
+    let witness_id_1 = RgbTxid::from_str(&txid_1).unwrap();
+    let witness_id_2 = RgbTxid::from_str(&txid_2).unwrap();
+    let mut consignment = RgbTransfer::load_file(&consignment_path).unwrap();
+    let witness_tx_2 = consignment
+        .bundled_witnesses()
+        .find(|witness_bundle| witness_bundle.witness_id() == witness_id_2)
+        .unwrap()
+        .tx
+        .clone();
+    for witness_id in [witness_id_1, witness_id_2] {
+        assert!(consignment.modify_bundle(witness_id, |witness_bundle| {
+            witness_bundle.spv_proof = Some(SpvProof {
+                block_height: pos.height(),
+                pos: 0,
+                merkle: Confined::try_from(vec![]).unwrap(),
+            })
+        }));
+    }
+    let consignment_file = tempfile::NamedTempFile::with_prefix("validate_consignment::").unwrap();
+    consignment.save_file(consignment_file.path()).unwrap();
+    let mut header =
+        BlockHeader::consensus_decode(&mut hex::decode(GENESIS_HEADER_HEX).unwrap().as_slice())
+            .unwrap();
+    header.merkle_root = witness_id_1.into();
+    let proven_status = |header: &BlockHeader| WitnessValidationStatus::Mined {
+        height: 100,
+        timestamp: i64::from(header.time),
+        block_hash: Some(header.block_hash().to_string()),
+    };
+    // the status of the first witness, once the consignment is validated having the resolver
+    // provide the given headers
+    let status_with = |headers: [BlockHeader; 2]| {
+        let resolver = MockResolver {
+            witness: (witness_tx_2.clone(), WitnessOrd::Mined(pos)),
+            headers,
+            header_requests: Cell::new(0),
+        };
+        let validation = validate_consignment_with_resolver(
+            &consignment_file.path().to_string_lossy(),
+            &resolver,
+            None,
+            None,
+            None,
+            &validation_options(None),
+        )
+        .unwrap();
+        assert_eq!(resolver.header_requests.get(), 2);
+        assert_matches!(
+            &validation.warnings[..],
+            [ValidationWarning::InvalidSpvProof { txid, .. }] if *txid == txid_2
+        );
+        let status = |txid: &str| {
+            let witness = validation.witnesses.iter().find(|w| w.txid == txid);
+            witness.unwrap().status.clone()
+        };
+        assert_eq!(
+            status(&txid_2),
+            WitnessValidationStatus::Mined {
+                height: 100,
+                timestamp: pos.timestamp(),
+                block_hash: None,
+            }
+        );
+        status(&txid_1)
+    };
+
+    // the same header provided twice is the one of the block the witness is proven mined in
+    assert_eq!(status_with([header, header]), proven_status(&header));
+
+    // competing blocks with different timestamps: the witness is proven mined in the one whose
+    // header was provided when verifying its proof, which its timestamp tells. Which one that is
+    // depends on the order the witnesses are resolved in, so either is fine, as long as the hash
+    // and the timestamp are the ones of the same header
+    let mut later_header = header;
+    later_header.time += 1;
+    let status = status_with([header, later_header]);
+    assert!([proven_status(&header), proven_status(&later_header)].contains(&status));
+
+    // competing blocks with the same timestamp: there's no telling which one the witness is
+    // proven mined in, so no hash is reported
+    let mut competing_header = header;
+    competing_header.nonce += 1;
+    assert_eq!(
+        status_with([header, competing_header]),
+        WitnessValidationStatus::Mined {
+            height: 100,
+            timestamp: i64::from(header.time),
+            block_hash: None,
+        }
+    );
+}
+
+/// A consignment may list a witness with more than one bundle, each disclosing some of the
+/// transitions the witness commits to and carrying an SPV proof of its own, or none. The
+/// validation goes by the first bundle listing the witness, so the reported block is the one its
+/// proof verifies against, whatever the other bundles carry.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn witness_listed_twice() {
+    initialize();
+
+    // resolver providing the given header for any height and resolving any witness as the given
+    // one, if any
+    struct MockResolver {
+        witness: Option<(BdkTransaction, WitnessOrd)>,
+        header: BlockHeader,
+    }
+    impl ResolveWitness for MockResolver {
+        fn resolve_witness(&self, _: RgbTxid) -> Result<WitnessStatus, WitnessResolverError> {
+            Ok(match &self.witness {
+                Some((tx, ord)) => WitnessStatus::Resolved(tx.clone(), *ord),
+                None => WitnessStatus::Unresolved,
+            })
+        }
+        fn get_block_header(&self, _: NonZeroU32) -> Result<BlockHeader, WitnessResolverError> {
+            Ok(self.header)
+        }
+        fn check_chain_net(&self, _: ChainNet) -> Result<(), WitnessResolverError> {
+            Ok(())
+        }
+    }
+
+    // a burn, whose bundle has two transitions (the split and the burn spending its output), both
+    // disclosed by its consignment
+    let mut party = get_funded_party!();
+    let asset = party.issue_asset_ifa(None, None, None);
+    party.create_utxos_default();
+    let txid = party.burn(&asset.asset_id, AMOUNT_SMALL, None).txid;
+    let transfers = party.list_transfers(Some(&asset.asset_id));
+    let transfer = transfers
+        .iter()
+        .find(|t| t.kind == TransferKind::Burn)
+        .unwrap();
+    let consignment = RgbTransfer::load_file(transfer.consignment_path.as_ref().unwrap()).unwrap();
+    let witness_id = RgbTxid::from_str(&txid).unwrap();
+    let [witness_bundle] = &consignment.bundles[..] else {
+        panic!("expected the bundle of the burn only");
+    };
+    assert_eq!(witness_bundle.witness_id(), witness_id);
+    let witness_tx = witness_bundle.tx.clone();
+    // the split comes first, as the burn spends it
+    let mut opids: Vec<(bool, OpId)> = witness_bundle
+        .bundle
+        .known_transitions
+        .iter()
+        .map(|kt| (kt.transition.transition_type == TS_BURN, kt.opid))
+        .collect();
+    opids.sort();
+    assert_matches!(&opids[..], [(false, _), (true, _)]);
+
+    // the proof of being the only TX of the block at the height of the given position, and one
+    // for a position such a block doesn't have
+    let pos = WitnessPos::bitcoin(NonZeroU32::new(100).unwrap(), now().unix_timestamp()).unwrap();
+    let spv_proof = |tx_pos: u32| {
+        Some(SpvProof {
+            block_height: pos.height(),
+            pos: tx_pos,
+            merkle: Confined::try_from(vec![]).unwrap(),
+        })
+    };
+    let (valid_proof, invalid_proof) = (spv_proof(0), spv_proof(1));
+    let mut header =
+        BlockHeader::consensus_decode(&mut hex::decode(GENESIS_HEADER_HEX).unwrap().as_slice())
+            .unwrap();
+    header.merkle_root = witness_id.into();
+
+    // the validation of the consignment listing the witness with two bundles, each disclosing one
+    // of the two transitions and carrying the given SPV proof
+    let validate_with = |spv_proofs: [&Option<SpvProof>; 2], resolver: &MockResolver| {
+        let bundles: Vec<_> = opids
+            .iter()
+            .zip(spv_proofs)
+            .map(|((_, opid), spv_proof)| {
+                let mut witness_bundle = witness_bundle.clone();
+                witness_bundle.bundle = witness_bundle.bundle.to_concealed_except(*opid).unwrap();
+                witness_bundle.spv_proof = spv_proof.clone();
+                witness_bundle
+            })
+            .collect();
+        let mut consignment = consignment.clone();
+        consignment.bundles = Confined::try_from(bundles).unwrap();
+        let file = tempfile::NamedTempFile::with_prefix("validate_consignment::").unwrap();
+        consignment.save_file(file.path()).unwrap();
+        let validation = validate_consignment_with_resolver(
+            &file.path().to_string_lossy(),
+            resolver,
+            None,
+            None,
+            None,
+            &validation_options(None),
+        )
+        .unwrap();
+        let [witness] = &validation.witnesses[..] else {
+            panic!("expected the witness of the burn only");
+        };
+        assert_eq!(witness.txid, txid);
+        (witness.status.clone(), validation.warnings)
+    };
+
+    // the witness is unknown to the resolver, so it's only resolved by the proof of the first
+    // bundle: its block is reported whether the second bundle carries a valid proof, one that
+    // doesn't verify or none
+    let resolver = MockResolver {
+        witness: None,
+        header,
+    };
+    for second_proof in [&valid_proof, &invalid_proof, &None] {
+        let (status, warnings) = validate_with([&valid_proof, second_proof], &resolver);
+        assert_eq!(
+            status,
+            WitnessValidationStatus::Mined {
+                height: 100,
+                timestamp: i64::from(header.time),
+                block_hash: Some(header.block_hash().to_string()),
+            }
+        );
+        assert!(warnings.is_empty());
+    }
+
+    // a first bundle with no proof, or with one that doesn't verify, has the witness looked up:
+    // no block is reported, as the valid proof of the second bundle is not the one gone by
+    let resolver = MockResolver {
+        witness: Some((witness_tx, WitnessOrd::Mined(pos))),
+        header,
+    };
+    let looked_up = WitnessValidationStatus::Mined {
+        height: 100,
+        timestamp: pos.timestamp(),
+        block_hash: None,
+    };
+    let (status, warnings) = validate_with([&None, &valid_proof], &resolver);
+    assert_eq!(status, looked_up);
+    assert!(warnings.is_empty());
+    let (status, warnings) = validate_with([&invalid_proof, &valid_proof], &resolver);
+    assert_eq!(status, looked_up);
+    assert_matches!(
+        &warnings[..],
+        [ValidationWarning::InvalidSpvProof { txid: warned, .. }] if *warned == txid
+    );
 }
 
 #[test]

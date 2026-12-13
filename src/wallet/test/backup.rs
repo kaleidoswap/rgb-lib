@@ -131,7 +131,7 @@ fn fail() {
     let target_dir = wallet_dir.parent().unwrap();
     let result = restore_backup(backup_file, PASSWORD, target_dir.to_str().unwrap());
     assert!(
-        matches!(result, Err(Error::WalletDirAlreadyExists { path: td }) if td == wallet_dir.to_str().unwrap())
+        matches!(result, Err(Error::WalletAlreadyOpen { path: td }) if td == wallet_dir.to_str().unwrap())
     );
 
     // restore with wrong password
@@ -199,6 +199,64 @@ fn fail() {
     assert!(
         matches!(result, Err(Error::InvalidFilePath { file_path: fp }) if fp == invalid_backup_path.to_str().unwrap())
     );
+}
+
+#[test]
+#[parallel]
+fn failed_backup_without_backup_info() {
+    let data_dir = PrivateDataDir::new();
+    let party = offline_party!(data_dir.wallet(true, None));
+    let backup_path = data_dir.sub_path("existing_backup");
+    fs::write(&backup_path, b"existing backup").unwrap();
+    assert!(party.db_backup_info_opt().is_none());
+
+    let result = party.wallet.backup(backup_path.to_str().unwrap(), PASSWORD);
+    assert!(matches!(result, Err(Error::FileAlreadyExists { .. })));
+    assert!(party.db_backup_info_opt().is_none());
+    assert!(!party.wallet.backup_info().unwrap());
+}
+
+#[test]
+#[parallel]
+fn failed_backup_preserves_backup_info() {
+    for previous_backup in [false, true] {
+        let data_dir = PrivateDataDir::new();
+        let mut party = offline_party!(data_dir.wallet(true, None));
+        let backup_path = data_dir.sub_path("backup");
+        party.wallet.get_address().unwrap();
+        if previous_backup {
+            party
+                .wallet
+                .backup_customize(
+                    backup_path.to_str().unwrap(),
+                    PASSWORD,
+                    Some(ScryptParams::new(Some(1), Some(1), Some(1))),
+                )
+                .unwrap();
+            assert!(!party.wallet.backup_info().unwrap());
+            party.wallet.get_address().unwrap();
+        } else {
+            fs::write(&backup_path, b"existing backup").unwrap();
+        }
+        let backup_info_before = party.db_backup_info();
+        assert!(party.wallet.backup_info().unwrap());
+
+        // Failure before archiving must restore the previous backup timestamp.
+        let result = party.wallet.backup(backup_path.to_str().unwrap(), PASSWORD);
+        assert!(matches!(result, Err(Error::FileAlreadyExists { .. })));
+        assert_eq!(party.db_backup_info(), backup_info_before);
+        assert!(party.wallet.backup_info().unwrap());
+
+        // Invalid scrypt parameters fail after the wallet data has been archived.
+        let result = party.wallet.backup_customize(
+            data_dir.sub_path("invalid_params").to_str().unwrap(),
+            PASSWORD,
+            Some(ScryptParams::new(Some(0), Some(0), Some(0))),
+        );
+        assert!(matches!(result, Err(Error::Internal { .. })));
+        assert_eq!(party.db_backup_info(), backup_info_before);
+        assert!(party.wallet.backup_info().unwrap());
+    }
 }
 
 #[cfg(feature = "electrum")]
@@ -456,4 +514,155 @@ fn snapshot_fail() {
     let sealed = seal_backup(snapshot, PASSWORD).unwrap();
     let result = wallet.backup_mark_done(&sealed);
     assert_matches!(result, Err(Error::Internal { .. }));
+}
+
+/// Recovering a wallet without a client-side data backup: a new wallet with the same keys and a
+/// fresh data directory finds the bitcoins back but not the RGB state. Its colored UTXOs, the
+/// one holding an asset included, are registered with no allocations, the consistency check
+/// passes and they're handed out as free UTXOs. The TX history is found back too, but every TX
+/// made before the recovery is listed as incoming, as the types of the wallet's own TXs were
+/// only kept in the lost data. The recovered sats are usable: an asset can be issued on the
+/// recovered colored UTXO, sent, and the rest drained.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn recover_without_backup() {
+    initialize();
+
+    // a wallet with a single colored UTXO, holding an issued asset
+    let mut party = get_funded_noutxo_party!();
+    party.create_utxos(false, Some(1), None, FEE_RATE, None);
+    mine(false);
+    let asset = party.issue_asset_nia(None);
+    let colored: Vec<Unspent> = party
+        .list_unspents_with_sync(false)
+        .into_iter()
+        .filter(|u| u.utxo.colorable)
+        .collect();
+    assert_eq!(colored.len(), 1);
+    let asset_outpoint = colored[0].utxo.outpoint.clone();
+    assert!(
+        colored[0]
+            .rgb_allocations
+            .iter()
+            .any(|a| a.asset_id == Some(asset.asset_id.clone()))
+    );
+    let btc_balance = party.get_btc_balance_with_sync();
+    let mut wallet_data = party.get_wallet_data();
+    let keys = party.get_keys();
+    drop(party);
+
+    // a new wallet with the same keys and a fresh data directory, going online with the
+    // consistency check, which scans both keychains
+    let data_dir = get_restore_dir_path(Some("recover_without_backup"));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    std::fs::create_dir_all(&data_dir).unwrap();
+    wallet_data.data_dir = data_dir.to_str().unwrap().to_string();
+    let mut party = offline_party!(Wallet::new(wallet_data, keys).unwrap());
+    let online = party.go_online(false, None);
+    let mut party = party!(party.wallet, online);
+
+    // the bitcoins are recovered
+    assert_eq!(party.get_btc_balance(), btc_balance);
+
+    // the TX history is recovered, but the wallet's own TXs are no longer told apart: the TX that
+    // created the colored UTXO is listed as incoming, with the fee as the only amount leaving the
+    // wallet
+    let transactions = party.list_transactions();
+    let create_utxos_tx = transactions
+        .iter()
+        .find(|t| t.txid == asset_outpoint.txid)
+        .unwrap();
+    assert_eq!(create_utxos_tx.transaction_type, TransactionType::Incoming);
+    assert_eq!(
+        create_utxos_tx.sent - create_utxos_tx.received,
+        create_utxos_tx.fee
+    );
+    assert!(
+        transactions
+            .iter()
+            .all(|t| t.transaction_type == TransactionType::Incoming)
+    );
+
+    // the RGB state is not
+    let assets = party.list_assets(&[]);
+    assert!(assets.nia.unwrap().is_empty());
+    assert!(matches!(
+        party.get_asset_balance_result(&asset.asset_id),
+        Err(Error::AssetNotFound { .. })
+    ));
+
+    // the UTXO holding the asset is registered as an ordinary UTXO with no allocations
+    let colored: Vec<Unspent> = party
+        .list_unspents(false)
+        .into_iter()
+        .filter(|u| u.utxo.colorable)
+        .collect();
+    assert_eq!(colored.len(), 1);
+    assert_eq!(colored[0].utxo.outpoint, asset_outpoint);
+    assert!(colored[0].rgb_allocations.is_empty());
+    let txo = party.db_txo(&asset_outpoint).unwrap();
+    assert!(txo.exists);
+    assert!(!txo.spent);
+    assert!(!txo.pending_witness);
+
+    // and it is handed out as a free UTXO
+    let receive_data = party.blind_receive();
+    let transfer = party.get_test_transfer_recipient(&receive_data.recipient_id);
+    assert_eq!(
+        transfer.recipient_type,
+        Some(RecipientTypeFull::Blind {
+            unblinded_utxo: asset_outpoint.clone()
+        })
+    );
+    // fail the receive, as a UTXO with a pending blinded receive can't be spent
+    assert!(party.fail_transfers_single(receive_data.batch_transfer_idx));
+
+    // the recovered sats are usable: a new asset lands on the recovered UTXO
+    let new_asset = party.issue_asset_nia(None);
+    let unspents = party.list_unspents(false);
+    let recovered = unspents
+        .iter()
+        .find(|u| u.utxo.outpoint == asset_outpoint)
+        .unwrap();
+    assert!(
+        recovered
+            .rgb_allocations
+            .iter()
+            .any(|a| a.asset_id == Some(new_asset.asset_id.clone()))
+    );
+
+    // part of it can be sent, which spends the recovered UTXO
+    let amount: u64 = 66;
+    let mut rcv_party = get_funded_party!();
+    let receive_data = rcv_party.blind_receive();
+    let recipient_map = blind_recipient_map(
+        &new_asset.asset_id,
+        &receive_data,
+        Assignment::Fungible(amount),
+    );
+    let txid = party.send_retry(&recipient_map);
+    assert!(!txid.is_empty());
+    rcv_party.wait_for_refresh(None);
+    party.wait_for_refresh(Some(&new_asset.asset_id));
+    mine(false);
+    rcv_party.wait_for_refresh(Some(&new_asset.asset_id));
+    party.wait_for_refresh(Some(&new_asset.asset_id));
+    let txo = party.db_txo(&asset_outpoint).unwrap();
+    assert!(txo.spent);
+    assert_eq!(
+        rcv_party.get_asset_balance(&new_asset.asset_id).settled,
+        amount
+    );
+
+    // and the rest can be drained (send_btc won't spend colored UTXOs, drain_to does), burning
+    // the change of the new asset along with it
+    party.drain_to(&rcv_party.get_address());
+    mine(false);
+    party.wait_for_unspents(false, 0);
+    let btc_balance = party.get_btc_balance_with_sync();
+    assert_eq!(btc_balance.vanilla.settled, 0);
+    assert_eq!(btc_balance.vanilla.future, 0);
+    assert_eq!(btc_balance.colored.settled, 0);
+    assert_eq!(btc_balance.colored.future, 0);
 }
