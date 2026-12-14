@@ -306,15 +306,42 @@ pub trait WalletBackup: WalletCore {
         if !client.encryption_enabled() {
             return Err(Error::VssEncryptionRequired);
         }
-        let (data, timestamp) = self.create_vss_snapshot()?;
-        let version = client.upload_backup(data).await?;
-        self.database().mark_vss_snapshot_backed_up(timestamp)?;
-        Ok(version)
+        let uploaded = self.vss_backup_snapshot_raw()?.upload(client).await?;
+        self.vss_backup_mark_done_raw(&uploaded)?;
+        Ok(uploaded.server_version())
     }
 
     #[cfg(feature = "vss")]
     fn create_vss_snapshot(&self) -> Result<(Vec<u8>, i128), Error> {
         snapshot_wallet_dir(self.wallet_dir(), self.database(), self.logger())
+    }
+
+    /// Copy the wallet's state for a VSS backup. The first of `vss_backup`'s three steps, and the
+    /// only one that needs the wallet.
+    #[cfg(feature = "vss")]
+    fn vss_backup_snapshot_raw(&self) -> Result<super::vss::VssSnapshot, Error> {
+        let (data, taken_at) = self.create_vss_snapshot()?;
+        Ok(super::vss::VssSnapshot::new(
+            data,
+            taken_at,
+            self.wallet_dir().clone(),
+        ))
+    }
+
+    /// Record an uploaded VSS snapshot as the wallet's latest backup, never moving the backup time
+    /// backwards and refusing a snapshot taken from another wallet.
+    #[cfg(feature = "vss")]
+    fn vss_backup_mark_done_raw(
+        &self,
+        uploaded: &super::vss::UploadedVssSnapshot,
+    ) -> Result<(), Error> {
+        if &uploaded.wallet_dir != self.wallet_dir() {
+            return Err(Error::Internal {
+                details: s!("the VSS snapshot was taken from another wallet"),
+            });
+        }
+        self.database()
+            .mark_vss_snapshot_backed_up(uploaded.taken_at)
     }
 
     /// Configure VSS backup for this wallet, enabling automatic backups

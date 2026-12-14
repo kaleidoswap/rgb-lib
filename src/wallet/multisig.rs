@@ -2684,6 +2684,21 @@ impl MultisigWallet {
         WalletBackup::vss_backup(self, client).await
     }
 
+    /// Copy the wallet's state for a VSS backup, without uploading it. See
+    /// [`Wallet::vss_backup_snapshot`](super::Wallet::vss_backup_snapshot).
+    pub fn vss_backup_snapshot(&self) -> Result<super::vss::VssSnapshot, Error> {
+        WalletBackup::vss_backup_snapshot_raw(self)
+    }
+
+    /// Record an uploaded VSS snapshot as the wallet's latest backup. See
+    /// [`Wallet::vss_backup_mark_done`](super::Wallet::vss_backup_mark_done).
+    pub fn vss_backup_mark_done(
+        &self,
+        uploaded: &super::vss::UploadedVssSnapshot,
+    ) -> Result<(), Error> {
+        WalletBackup::vss_backup_mark_done_raw(self, uploaded)
+    }
+
     /// Get VSS backup info.
     pub async fn vss_backup_info(
         &self,

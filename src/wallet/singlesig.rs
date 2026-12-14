@@ -3847,6 +3847,39 @@ impl Wallet {
         WalletBackup::vss_backup(self, client).await
     }
 
+    /// Copy the wallet's state for a VSS backup, without uploading it.
+    ///
+    /// This is the part of [`vss_backup`](Self::vss_backup) that needs the wallet. Uploading is
+    /// left to [`VssSnapshot::upload`](super::vss::VssSnapshot::upload), which doesn't, so the
+    /// wallet keeps working meanwhile. Once the upload succeeds, record it with
+    /// [`vss_backup_mark_done`](Self::vss_backup_mark_done); until then
+    /// [`backup_info`](RgbWalletOpsOffline::backup_info) keeps reporting a backup as due.
+    ///
+    /// The VSS backup and the file backup ([`backup_snapshot`](RgbWalletOpsOffline::backup_snapshot))
+    /// share that one record: a wallet backed up to both should mark each done only once both
+    /// destinations hold the state.
+    pub fn vss_backup_snapshot(&self) -> Result<super::vss::VssSnapshot, Error> {
+        info!(self.logger(), "Taking VSS backup snapshot...");
+        let snapshot = WalletBackup::vss_backup_snapshot_raw(self)?;
+        info!(self.logger(), "VSS backup snapshot completed");
+        Ok(snapshot)
+    }
+
+    /// Record a snapshot uploaded by [`VssSnapshot::upload`](super::vss::VssSnapshot::upload) as
+    /// the wallet's latest backup.
+    ///
+    /// The backup counts from the moment its snapshot was taken, so a change made after that keeps
+    /// [`backup_info`](RgbWalletOpsOffline::backup_info) reporting a backup as due.
+    pub fn vss_backup_mark_done(
+        &self,
+        uploaded: &super::vss::UploadedVssSnapshot,
+    ) -> Result<(), Error> {
+        info!(self.logger(), "Marking VSS backup done...");
+        WalletBackup::vss_backup_mark_done_raw(self, uploaded)?;
+        info!(self.logger(), "Mark VSS backup done completed");
+        Ok(())
+    }
+
     /// Get VSS backup info.
     pub async fn vss_backup_info(
         &self,

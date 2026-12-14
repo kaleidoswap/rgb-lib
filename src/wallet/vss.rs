@@ -877,6 +877,72 @@ pub struct VssBackupInfo {
     pub last_auto_backup_error: Option<String>,
 }
 
+/// A copy of a wallet's state for a VSS backup, taken by `vss_backup_snapshot` while holding the
+/// wallet. Uploading it ([`VssSnapshot::upload`]) doesn't need the wallet, so the wallet keeps
+/// working meanwhile.
+pub struct VssSnapshot {
+    data: Vec<u8>,
+    taken_at: i128,
+    wallet_dir: PathBuf,
+}
+
+impl std::fmt::Debug for VssSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VssSnapshot")
+            .field("bytes", &self.data.len())
+            .field("taken_at", &self.taken_at)
+            .field("wallet_dir", &self.wallet_dir)
+            .finish()
+    }
+}
+
+impl VssSnapshot {
+    pub(crate) fn new(data: Vec<u8>, taken_at: i128, wallet_dir: PathBuf) -> Self {
+        Self {
+            data,
+            taken_at,
+            wallet_dir,
+        }
+    }
+
+    /// Size of the compressed, not yet encrypted, snapshot in bytes.
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Whether the snapshot is empty (it never is for a real wallet).
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Encrypt the snapshot and publish it as the store's backup, unless another client published
+    /// a newer one meanwhile ([`VssBackupClient::upload_backup`]). Nothing is recorded in the
+    /// wallet: pass the result to `vss_backup_mark_done`.
+    pub async fn upload(self, client: &VssBackupClient) -> Result<UploadedVssSnapshot, Error> {
+        let server_version = client.upload_backup(self.data).await?;
+        Ok(UploadedVssSnapshot {
+            taken_at: self.taken_at,
+            wallet_dir: self.wallet_dir,
+            server_version,
+        })
+    }
+}
+
+/// A [`VssSnapshot`] the server accepted, to record with `vss_backup_mark_done`.
+#[derive(Debug, Clone)]
+pub struct UploadedVssSnapshot {
+    pub(crate) taken_at: i128,
+    pub(crate) wallet_dir: PathBuf,
+    server_version: i64,
+}
+
+impl UploadedVssSnapshot {
+    /// The server-side version the upload published.
+    pub fn server_version(&self) -> i64 {
+        self.server_version
+    }
+}
+
 /// Create a zip archive of a wallet directory in memory
 fn zip_wallet_to_bytes(wallet_dir: &Path, logger: &Logger) -> Result<Vec<u8>, Error> {
     let mut buffer = std::io::Cursor::new(Vec::new());
