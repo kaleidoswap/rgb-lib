@@ -16305,7 +16305,94 @@ fn send_post_error_unreachable_not_revoked() {
     assert_eq!(rcv_party.get_asset_balance(&asset.asset_id).settled, amount);
 }
 
-/// `send_begin_excluding` never spends an excluded UTXO: not as an asset input, not as an extra
+/// The recipient map of a donation of `amount` to a single out-of-band recipient.
+#[cfg(feature = "electrum")]
+fn out_of_band_recipient(
+    asset_id: &str,
+    amount: u64,
+    recipient_id: &str,
+) -> HashMap<String, Vec<Recipient>> {
+    HashMap::from([(
+        asset_id.to_string(),
+        vec![Recipient {
+            assignment: Assignment::Fungible(amount),
+            recipient_id: recipient_id.to_string(),
+            public_key: None,
+            expiration_timestamp: None,
+            encryption: Encryption::Unsupported,
+            witness_data: None,
+            transport_endpoints: vec![],
+        }],
+    )])
+}
+
+#[cfg(feature = "electrum")]
+fn begin_with_outpoints(
+    party: &mut SinglesigParty,
+    recipient_map: &HashMap<String, Vec<Recipient>>,
+    include: Vec<Outpoint>,
+    exclude: Vec<Outpoint>,
+    dry_run: bool,
+) -> Result<SendBeginResult, Error> {
+    party.wallet.send_begin_with_outpoints(
+        party.online,
+        recipient_map.clone(),
+        true,
+        FEE_RATE,
+        MIN_CONFIRMATIONS,
+        default_send_expiration(),
+        None,
+        dry_run,
+        None,
+        include,
+        exclude,
+    )
+}
+
+/// The outpoints spent by a PSBT.
+#[cfg(feature = "electrum")]
+fn psbt_inputs(psbt: &str) -> HashSet<Outpoint> {
+    Psbt::from_str(psbt)
+        .unwrap()
+        .unsigned_tx
+        .input
+        .iter()
+        .map(|i| Outpoint::from(i.previous_output))
+        .collect()
+}
+
+/// The UTXO holding an allocation of the given amount of the asset.
+#[cfg(feature = "electrum")]
+fn outpoint_holding(unspents: &[Unspent], asset_id: &str, amount: u64) -> Outpoint {
+    unspents
+        .iter()
+        .find(|u| {
+            u.rgb_allocations.iter().any(|a| {
+                a.asset_id.as_deref() == Some(asset_id)
+                    && a.assignment == Assignment::Fungible(amount)
+            })
+        })
+        .unwrap()
+        .utxo
+        .outpoint
+        .clone()
+}
+
+/// The allocations held by the UTXO at the given outpoint, if it's unspent.
+#[cfg(feature = "electrum")]
+fn allocations_on(unspents: &[Unspent], outpoint: &Outpoint) -> Option<Vec<Assignment>> {
+    unspents
+        .iter()
+        .find(|u| &u.utxo.outpoint == outpoint)
+        .map(|u| {
+            u.rgb_allocations
+                .iter()
+                .map(|a| a.assignment.clone())
+                .collect()
+        })
+}
+
+/// `send_begin_with_outpoints` never spends an excluded UTXO: not as an asset input, not as an extra
 /// input pulled in for fees and not as a change destination, while `send_begin` keeps selecting
 /// the UTXOs with the smallest amounts first.
 #[cfg(feature = "electrum")]
@@ -16323,20 +16410,7 @@ fn begin_excluding() {
     // issue the asset to 3 UTXOs, one allocation each
     let asset = party.issue_asset_nia(Some(&[AMOUNT, AMOUNT * 2, AMOUNT * 3]));
     let unspents = party.list_unspents(true);
-    let holding = |amt: u64| -> Outpoint {
-        unspents
-            .iter()
-            .find(|u| {
-                u.rgb_allocations.iter().any(|a| {
-                    a.asset_id.as_ref() == Some(&asset.asset_id)
-                        && a.assignment == Assignment::Fungible(amt)
-                })
-            })
-            .unwrap()
-            .utxo
-            .outpoint
-            .clone()
-    };
+    let holding = |amt: u64| outpoint_holding(&unspents, &asset.asset_id, amt);
     let (small, mid, large) = (holding(AMOUNT), holding(AMOUNT * 2), holding(AMOUNT * 3));
     let free: Vec<Outpoint> = unspents
         .iter()
@@ -16346,40 +16420,9 @@ fn begin_excluding() {
     assert!(!free.is_empty());
 
     let receive_data = rcv_party.blind_receive();
-    let recipient_map = HashMap::from([(
-        asset.asset_id.clone(),
-        vec![Recipient {
-            assignment: Assignment::Fungible(amount),
-            recipient_id: receive_data.recipient_id.clone(),
-            public_key: None,
-            expiration_timestamp: None,
-            encryption: Encryption::Unsupported,
-            witness_data: None,
-            transport_endpoints: vec![],
-        }],
-    )]);
-    let psbt_inputs = |psbt: &str| -> HashSet<Outpoint> {
-        Psbt::from_str(psbt)
-            .unwrap()
-            .unsigned_tx
-            .input
-            .iter()
-            .map(|i| Outpoint::from(i.previous_output))
-            .collect()
-    };
+    let recipient_map = out_of_band_recipient(&asset.asset_id, amount, &receive_data.recipient_id);
     let begin = |party: &mut SinglesigParty, exclude: Vec<Outpoint>, dry_run: bool| {
-        party.wallet.send_begin_excluding(
-            party.online,
-            recipient_map.clone(),
-            true,
-            FEE_RATE,
-            MIN_CONFIRMATIONS,
-            default_send_expiration(),
-            None,
-            dry_run,
-            None,
-            exclude,
-        )
+        begin_with_outpoints(party, &recipient_map, vec![], exclude, dry_run)
     };
 
     // without an exclusion the smallest allocation is spent, as send_begin does
@@ -16430,17 +16473,7 @@ fn begin_excluding() {
 
     // the excluded UTXOs still hold their allocations, the change landed elsewhere
     let unspents = party.list_unspents(true);
-    let allocation = |outpoint: &Outpoint| -> Option<Vec<Assignment>> {
-        unspents
-            .iter()
-            .find(|u| &u.utxo.outpoint == outpoint)
-            .map(|u| {
-                u.rgb_allocations
-                    .iter()
-                    .map(|a| a.assignment.clone())
-                    .collect()
-            })
-    };
+    let allocation = |outpoint: &Outpoint| allocations_on(&unspents, outpoint);
     assert_eq!(allocation(&small), Some(vec![Assignment::Fungible(AMOUNT)]));
     assert_eq!(
         allocation(&mid),
@@ -16475,4 +16508,158 @@ fn begin_excluding() {
         true,
     );
     assert_matches!(result, Err(Error::InvalidTxid));
+}
+
+/// `send_begin_with_outpoints` spends all the included UTXOs and no other one holding allocations,
+/// moving to the change what the send doesn't need, and refuses a UTXO it can't spend and a list
+/// that doesn't cover the amount.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn begin_including() {
+    initialize();
+
+    let amount: u64 = 66;
+
+    // wallets
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+
+    // issue the asset to 3 UTXOs, one allocation each, and another asset to a 4th one
+    let asset = party.issue_asset_nia(Some(&[AMOUNT, AMOUNT * 2, AMOUNT * 3]));
+    let other_asset = party.issue_asset_nia(Some(&[AMOUNT * 4]));
+    let unspents = party.list_unspents(true);
+    let holding = |amt: u64| outpoint_holding(&unspents, &asset.asset_id, amt);
+    let (small, mid, large) = (holding(AMOUNT), holding(AMOUNT * 2), holding(AMOUNT * 3));
+    let other = outpoint_holding(&unspents, &other_asset.asset_id, AMOUNT * 4);
+    let colored = HashSet::from([small.clone(), mid.clone(), large.clone(), other.clone()]);
+    assert_eq!(colored.len(), 4);
+    let free: Vec<Outpoint> = unspents
+        .iter()
+        .filter(|u| u.utxo.colorable && u.rgb_allocations.is_empty() && u.pending_blinded == 0)
+        .map(|u| u.utxo.outpoint.clone())
+        .collect();
+    assert!(!free.is_empty());
+
+    let receive_data = rcv_party.blind_receive();
+    let recipient =
+        |amount: u64| out_of_band_recipient(&asset.asset_id, amount, &receive_data.recipient_id);
+    let dry_run =
+        |party: &mut SinglesigParty, amount: u64, include: &[&Outpoint], exclude: &[&Outpoint]| {
+            begin_with_outpoints(
+                party,
+                &recipient(amount),
+                include.iter().copied().cloned().collect(),
+                exclude.iter().copied().cloned().collect(),
+                true,
+            )
+            .map(|b| psbt_inputs(&b.psbt))
+        };
+    let colored_inputs = |inputs: HashSet<Outpoint>| -> HashSet<Outpoint> {
+        inputs.intersection(&colored).cloned().collect()
+    };
+
+    // with no UTXO included the smallest allocation is spent, as send_begin does
+    let inputs = dry_run(&mut party, amount, &[], &[]).unwrap();
+    assert_eq!(colored_inputs(inputs), HashSet::from([small.clone()]));
+
+    // the included UTXO is spent instead, once if it's repeated
+    let inputs = dry_run(&mut party, amount, &[&large, &large], &[]).unwrap();
+    assert_eq!(colored_inputs(inputs), HashSet::from([large.clone()]));
+
+    // all the included UTXOs are spent, even if one is enough
+    let inputs = dry_run(&mut party, amount, &[&mid, &large], &[]).unwrap();
+    assert_eq!(
+        colored_inputs(inputs),
+        HashSet::from([mid.clone(), large.clone()])
+    );
+
+    // an empty UTXO can be included too
+    let inputs = dry_run(&mut party, amount, &[&mid, &free[0]], &[]).unwrap();
+    assert!(inputs.contains(&free[0]));
+    assert_eq!(colored_inputs(inputs), HashSet::from([mid.clone()]));
+
+    // the two lists work together: with the empty UTXOs excluded only the included one is spent
+    let exclude: Vec<&Outpoint> = free.iter().collect();
+    let inputs = dry_run(&mut party, amount, &[&large], &exclude).unwrap();
+    assert_eq!(inputs, HashSet::from([large.clone()]));
+
+    // a list that doesn't cover the amount isn't completed with other UTXOs
+    let result = dry_run(&mut party, AMOUNT + 1, &[&small], &[]);
+    assert_matches!(
+        result,
+        Err(Error::InsufficientAssignments { asset_id, available })
+            if asset_id == asset.asset_id && available.fungible == AMOUNT
+    );
+    let result = dry_run(&mut party, amount, &[&other], &[]);
+    assert_matches!(result, Err(Error::InsufficientAssignments { .. }));
+
+    // an unknown UTXO is refused, as is one that is also excluded and a malformed TXID
+    let foreign = Outpoint {
+        txid: s!("0000000000000000000000000000000000000000000000000000000000000001"),
+        vout: 0,
+    };
+    let result = dry_run(&mut party, amount, &[&large, &foreign], &[]);
+    assert_matches!(
+        result,
+        Err(Error::InvalidIncludedOutpoint { details })
+            if details == format!("{foreign} is unknown or can't be spent")
+    );
+    let result = dry_run(&mut party, amount, &[&large, &mid], &[&mid]);
+    assert_matches!(
+        result,
+        Err(Error::InvalidIncludedOutpoint { details })
+            if details == format!("{mid} is also excluded")
+    );
+    let malformed = Outpoint {
+        txid: s!("not a txid"),
+        vout: 0,
+    };
+    let result = dry_run(&mut party, amount, &[&malformed], &[]);
+    assert_matches!(result, Err(Error::InvalidTxid));
+
+    // send including more than needed and a UTXO holding another asset
+    let begun = begin_with_outpoints(
+        &mut party,
+        &recipient(amount),
+        vec![mid.clone(), large.clone(), other.clone()],
+        vec![],
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        colored_inputs(psbt_inputs(&begun.psbt)),
+        HashSet::from([mid.clone(), large.clone(), other.clone()])
+    );
+
+    // the UTXOs of the pending send can't be included in another one
+    let result = dry_run(&mut party, amount, &[&large], &[]);
+    assert_matches!(result, Err(Error::InvalidIncludedOutpoint { .. }));
+
+    let signed = party.wallet.sign_psbt(begun.psbt, None).unwrap();
+    let txid = party.wallet.send_end(party.online, signed).unwrap().txid;
+    mine(false);
+    party.wait_for_transfer_status_sender(Some(&asset.asset_id), &txid, TransferStatus::Settled);
+
+    // the UTXO left out still holds its allocation and nothing was lost from the ones spent
+    let unspents = party.list_unspents(true);
+    assert_eq!(
+        allocations_on(&unspents, &small),
+        Some(vec![Assignment::Fungible(AMOUNT)])
+    );
+    for spent in [&mid, &large, &other] {
+        assert_eq!(allocations_on(&unspents, spent), None);
+    }
+    assert_eq!(
+        party.get_asset_balance(&asset.asset_id).settled,
+        AMOUNT * 6 - amount
+    );
+    assert_eq!(
+        party.get_asset_balance(&other_asset.asset_id).settled,
+        AMOUNT * 4
+    );
+
+    // what was moved to the change can be spent again
+    let inputs = dry_run(&mut party, AMOUNT * 6 - amount, &[], &[]).unwrap();
+    assert!(inputs.contains(&small));
 }

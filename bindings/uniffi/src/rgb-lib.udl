@@ -125,6 +125,7 @@ interface RgbLibError {
   InvalidFilePath(string file_path);
   InvalidFingerprint();
   InvalidPsbtOperationStatus(string details);
+  InvalidIncludedOutpoint(string details);
   InvalidIndexer(string details);
   InvalidInvoice(string details);
   InvalidLinkedContract(string contract_id, string details);

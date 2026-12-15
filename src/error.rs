@@ -506,6 +506,13 @@ pub enum Error {
     #[error("Invalid fingerprint")]
     InvalidFingerprint,
 
+    /// An outpoint to be spent by a send is unknown, can't be spent or is also excluded
+    #[error("Invalid included outpoint: {details}")]
+    InvalidIncludedOutpoint {
+        /// Error details
+        details: String,
+    },
+
     /// The provided indexer is invalid
     #[error("Invalid indexer: {details}")]
     InvalidIndexer {

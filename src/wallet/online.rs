@@ -7484,6 +7484,42 @@ pub trait WalletOnline: WalletOffline {
         Ok((fee_rate_checked, unspents, input_unspents, stock))
     }
 
+    /// The UTXOs at `include_outpoints`, which a send has to spend, all of them and no other one
+    /// holding allocations, along with the selection they make. Each has to be in `input_unspents`,
+    /// the spendable ones, and together they can't hold more allocations of an asset than
+    /// `max_allocations` (see [`Self::max_input_allocations`]).
+    fn get_included_unspents(
+        include_outpoints: &[Outpoint],
+        exclude_outpoints: &[Outpoint],
+        input_unspents: &[LocalUnspent],
+        max_allocations: usize,
+    ) -> Result<(Vec<LocalUnspent>, SelectedInputs), Error> {
+        let mut included: Vec<LocalUnspent> = vec![];
+        let mut selected = SelectedInputs::default();
+        for outpoint in include_outpoints {
+            let invalid = |reason: &str| Error::InvalidIncludedOutpoint {
+                details: format!("{outpoint} {reason}"),
+            };
+            if exclude_outpoints.contains(outpoint) {
+                return Err(invalid("is also excluded"));
+            }
+            if included.iter().any(|u| u.utxo.outpoint() == *outpoint) {
+                continue;
+            }
+            let unspent = input_unspents
+                .iter()
+                .find(|u| u.utxo.outpoint() == *outpoint)
+                .ok_or_else(|| invalid("is unknown or can't be spent"))?;
+            if !selected.select(unspent, max_allocations) {
+                return Err(invalid(
+                    "adds too many allocations or too much of an asset to the ones included",
+                ));
+            }
+            included.push(unspent.clone());
+        }
+        Ok((included, selected))
+    }
+
     /// Check that a recipient `assignment` is valid for an asset with the given `schema`.
     fn check_recipient_assignment(
         assignment: &Assignment,
@@ -7730,6 +7766,7 @@ pub trait WalletOnline: WalletOffline {
                 false,
                 unspents.clone(),
                 input_unspents,
+                &[],
                 witness_recipients,
                 fee_rate_checked,
                 min_confirmations,
@@ -7780,6 +7817,7 @@ pub trait WalletOnline: WalletOffline {
         donation: bool,
         unspents: Vec<LocalUnspent>,
         input_unspents: &[LocalUnspent],
+        included: &[LocalUnspent],
         witness_recipients: &Vec<(ScriptBuf, u64)>,
         fee_rate_checked: FeeRate,
         min_confirmations: u8,
@@ -7801,6 +7839,8 @@ pub trait WalletOnline: WalletOffline {
                     .iter()
                     .map(|o| o.clone().into())
             })
+            // what the UTXOs included hold and no asset needs is moved to the change
+            .chain(included.iter().map(|u| u.utxo.clone().into()))
             .collect();
         let (mut psbt, btc_change) = self.try_prepare_psbt(
             input_unspents,
@@ -7912,6 +7952,7 @@ pub trait WalletOnline: WalletOffline {
         sender_transport_endpoint: Option<String>,
         dry_run: bool,
         lock_time: Option<u32>,
+        include_outpoints: &[Outpoint],
         exclude_outpoints: &[Outpoint],
     ) -> Result<BeginOperationData, Error> {
         if recipient_map.is_empty() || recipient_map.values().any(|v| v.is_empty()) {
@@ -7949,6 +7990,19 @@ pub trait WalletOnline: WalletOffline {
 
         let (fee_rate_checked, unspents, input_unspents, mut stock) =
             self.get_transfer_begin_data(txn, fee_rate, exclude_outpoints)?;
+        let max_allocations = Self::max_input_allocations(&TypeOfTransition::Transfer);
+        let (included, included_selected) = Self::get_included_unspents(
+            include_outpoints,
+            exclude_outpoints,
+            &input_unspents,
+            max_allocations,
+        )?;
+        // the UTXOs the assets are selected from: the ones included, if any
+        let asset_unspents = if included.is_empty() {
+            &input_unspents
+        } else {
+            &included
+        };
 
         let chainnet: ChainNet = self.bitcoin_network().into();
         let mut witness_recipients: Vec<(ScriptBuf, u64)> = vec![];
@@ -8051,8 +8105,8 @@ pub trait WalletOnline: WalletOffline {
         Ok(loop {
             // the inputs selected for all the assets, which are spent together, selected for one
             // asset after the other in a stable order (by asset ID), as the selection for an asset
-            // depends on the UTXOs selected for the ones before
-            let mut selected = SelectedInputs::default();
+            // depends on the UTXOs selected for the ones before. The ones included are all spent
+            let mut selected = included_selected.clone();
             for asset_id in assets_data.keys() {
                 let (asset_info, original_assignments_needed) =
                     assets_data.get(asset_id).unwrap().clone();
@@ -8067,9 +8121,9 @@ pub trait WalletOnline: WalletOffline {
                 let asset_spend = self.select_rgb_inputs(
                     asset_id.clone(),
                     &assignments_needed,
-                    input_unspents.clone(),
+                    asset_unspents.clone(),
                     &mut selected,
-                    Self::max_input_allocations(&TypeOfTransition::Transfer),
+                    max_allocations,
                 )?;
 
                 let transfer_info = InfoAssetTransfer {
@@ -8146,6 +8200,7 @@ pub trait WalletOnline: WalletOffline {
                 donation,
                 unspents.clone(),
                 &input_unspents,
+                &included,
                 &witness_recipients,
                 fee_rate_checked,
                 min_confirmations,

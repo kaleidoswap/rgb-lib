@@ -2565,6 +2565,7 @@ impl MultisigWallet {
             true,
             None,
             &[],
+            &[],
         )?;
         let res = self.post_operation(
             &txn,
