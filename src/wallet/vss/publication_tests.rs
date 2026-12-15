@@ -17,11 +17,20 @@ pub(crate) struct Store {
     pub(crate) objects: BTreeMap<String, KeyValue>,
     pub(crate) version: i64,
     pub(crate) failure: Option<Failure>,
+    /// Publish the next manifest but answer with an error, as a lost reply looks to the client.
+    pub(crate) lose_publish_reply: bool,
     pub(crate) advance_pointer_on_chunk: bool,
     pub(crate) switch_on_read: Option<Vec<u8>>,
 }
 
 impl Store {
+    fn loses_reply(&self, request: &PutObjectRequest) -> bool {
+        self.lose_publish_reply
+            && request
+                .transaction_items
+                .iter()
+                .any(|kv| kv.key == BACKUP_KEY_MANIFEST)
+    }
     fn failure(&self, request: &PutObjectRequest) -> bool {
         request
             .transaction_items
@@ -116,6 +125,8 @@ impl MockVss {
                     503
                 } else if state.conflict(&req) {
                     409
+                } else if state.loses_reply(&req) {
+                    503
                 } else {
                     200
                 }
@@ -129,6 +140,7 @@ impl MockVss {
                 if state.conflict(&req) {
                     return error(ErrorCode::ConflictException);
                 }
+                let loses_reply = state.loses_reply(&req);
                 for kv in req.transaction_items {
                     state.objects.insert(
                         kv.key.clone(),
@@ -147,6 +159,10 @@ impl MockVss {
                     state.advance_pointer_on_chunk = false;
                     let manifest = state.objects[BACKUP_KEY_MANIFEST].value.clone();
                     state.seed(BACKUP_KEY_MANIFEST, manifest);
+                }
+                if loses_reply {
+                    state.lose_publish_reply = false;
+                    return error(ErrorCode::InternalServerException);
                 }
                 PutObjectResponse {}.encode_to_vec()
             })
@@ -303,6 +319,56 @@ fn slow_upload_cannot_replace_a_concurrently_published_backup() {
         Err(Error::VssVersionConflict { .. })
     ));
     assert_eq!(server.download().unwrap(), baseline);
+}
+
+fn snapshot(byte: u8) -> VssSnapshot {
+    VssSnapshot::new(zip_payload(byte, false), 0, PathBuf::new())
+}
+
+#[test]
+fn a_publication_whose_reply_is_lost_is_recognised() {
+    let server = MockVss::new();
+    let client = &server.client;
+    let run = client.handle();
+    assert_eq!(run.block_on(client.get_backup_head()).unwrap(), None);
+    server.upload(zip_payload(1, false)).unwrap();
+
+    server.state.lock().unwrap().lose_publish_reply = true;
+    let snapshot = snapshot(2);
+    let generation = snapshot.generation().to_string();
+    let uploaded = run.block_on(snapshot.upload(client)).unwrap();
+    assert!(!server.state.lock().unwrap().lose_publish_reply);
+    assert_eq!(uploaded.server_version(), 2);
+    assert_eq!(
+        run.block_on(client.get_backup_head()).unwrap(),
+        Some(VssBackupHead {
+            server_version: 2,
+            generation: Some(generation),
+        })
+    );
+    assert_eq!(server.download().unwrap(), zip_payload(2, false));
+}
+
+#[test]
+fn a_snapshot_replaces_only_the_version_it_was_told_to() {
+    let server = MockVss::new();
+    let client = &server.client;
+    let run = client.handle();
+    server.upload(zip_payload(1, false)).unwrap();
+    let checked = run.block_on(client.get_backup_version()).unwrap();
+    // another client publishes between the caller's check and its upload
+    server.upload(zip_payload(2, false)).unwrap();
+    for stale in [checked, None] {
+        assert!(matches!(
+            run.block_on(snapshot(3).upload_replacing(client, stale)),
+            Err(Error::VssVersionConflict { .. })
+        ));
+    }
+    assert_eq!(server.download().unwrap(), zip_payload(2, false));
+    let uploaded = run
+        .block_on(snapshot(3).upload_replacing(client, Some(2)))
+        .unwrap();
+    assert_eq!(uploaded.server_version(), 3);
 }
 
 #[test]

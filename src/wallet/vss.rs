@@ -391,16 +391,31 @@ impl VssBackupClient {
     ///
     /// Returns the version number of the uploaded backup.
     pub async fn upload_backup(&self, data: Vec<u8>) -> Result<i64, Error> {
+        self.check_upload(&data)?;
+        // Pin the publication version before staging. A slow upload cannot
+        // replace a newer backup committed by another client in the meantime.
+        let replaces = self.get_backup_version().await?;
+        self.publish_backup(data, new_generation(), replaces).await
+    }
+
+    /// Check that `data` can be uploaded by this client and return its wallet fingerprint.
+    fn check_upload(&self, data: &[u8]) -> Result<String, Error> {
         if !self.encryption_enabled {
             return Err(Error::VssEncryptionRequired);
         }
-        let fingerprint = get_fingerprint_from_zip_bytes(&data)?;
-        // Pin the publication version before staging. A slow upload cannot
-        // replace a newer backup committed by another client in the meantime.
-        let manifest_version = self
-            .get_current_version(BACKUP_KEY_MANIFEST)
-            .await?
-            .unwrap_or(0);
+        get_fingerprint_from_zip_bytes(data)
+    }
+
+    /// Publish `data` as `generation`, replacing exactly version `replaces` of the backup (`None`:
+    /// the store must hold none).
+    async fn publish_backup(
+        &self,
+        data: Vec<u8>,
+        generation: String,
+        replaces: Option<i64>,
+    ) -> Result<i64, Error> {
+        let fingerprint = self.check_upload(&data)?;
+        let manifest_version = replaces.unwrap_or(0);
         let legacy_metadata_version = self
             .get_current_version(BACKUP_KEY_METADATA)
             .await?
@@ -412,13 +427,12 @@ impl VssBackupClient {
         let metadata = VssEncryptionMetadata::new();
         let upload_data = encrypt_data(&data, &self.signing_key, &metadata, None)?;
         drop(data);
-        let generation = hex::encode(rand::random::<[u8; 32]>());
         let manifest = BackupManifest {
             chunk_count: upload_data.len().div_ceil(VSS_CHUNK_SIZE),
             total_size: upload_data.len(),
             encrypted: true,
             version: VSS_MANIFEST_VERSION,
-            generation: Some(generation),
+            generation: Some(generation.clone()),
         };
         for (index, chunk) in upload_data.chunks(VSS_CHUNK_SIZE).enumerate() {
             self.client
@@ -438,7 +452,8 @@ impl VssBackupClient {
         // The one mutable pointer and its generation-specific metadata become
         // visible atomically. Published generations are retained for readers
         // that fetched an earlier manifest; delete_backup removes all of them.
-        self.client
+        let published = self
+            .client
             .put_object(&PutObjectRequest {
                 store_id: self.store_id.clone(),
                 global_version: None,
@@ -474,8 +489,17 @@ impl VssBackupClient {
                 ],
                 delete_items: vec![],
             })
-            .await
-            .map_err(vss_error_to_rgb_error)?;
+            .await;
+        if let Err(e) = published {
+            // The server may have published it and only the reply got lost (a retry then
+            // conflicts with the first try): the generation tells.
+            return match self.get_backup_head().await {
+                Ok(Some(head)) if head.generation.as_deref() == Some(&generation) => {
+                    Ok(head.server_version)
+                }
+                _ => Err(vss_error_to_rgb_error(e)),
+            };
+        }
         Ok(manifest_version + 1)
     }
 
@@ -530,6 +554,12 @@ impl VssBackupClient {
 
     /// Get the backup manifest
     async fn get_manifest(&self) -> Result<BackupManifest, Error> {
+        let (manifest, _) = self.get_versioned_manifest().await?;
+        Ok(manifest)
+    }
+
+    /// Get the backup manifest and its server-side version, from one read
+    async fn get_versioned_manifest(&self) -> Result<(BackupManifest, i64), Error> {
         let request = GetObjectRequest {
             store_id: self.store_id.clone(),
             key: BACKUP_KEY_MANIFEST.to_string(),
@@ -541,17 +571,28 @@ impl VssBackupClient {
             .await
             .map_err(vss_error_to_rgb_error)?;
 
-        let manifest_bytes = response
-            .value
-            .map(|kv| kv.value)
-            .ok_or(Error::VssBackupNotFound)?;
+        let kv = response.value.ok_or(Error::VssBackupNotFound)?;
 
         let manifest: BackupManifest =
-            serde_json::from_slice(&manifest_bytes).map_err(|e| Error::Internal {
+            serde_json::from_slice(&kv.value).map_err(|e| Error::Internal {
                 details: format!("Failed to parse backup manifest: {e}"),
             })?;
         manifest.validate()?;
-        Ok(manifest)
+        Ok((manifest, kv.version))
+    }
+
+    /// Get which backup the store holds: its version and the generation identifying its upload.
+    ///
+    /// Returns `None` if no backup exists.
+    pub async fn get_backup_head(&self) -> Result<Option<VssBackupHead>, Error> {
+        match self.get_versioned_manifest().await {
+            Ok((manifest, server_version)) => Ok(Some(VssBackupHead {
+                server_version,
+                generation: manifest.generation,
+            })),
+            Err(Error::VssBackupNotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Get the encryption metadata
@@ -877,6 +918,21 @@ pub struct VssBackupInfo {
     pub last_auto_backup_error: Option<String>,
 }
 
+/// Which backup a store holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VssBackupHead {
+    /// Server-side version of the backup
+    pub server_version: i64,
+    /// Random identifier of the upload that published it ([`VssSnapshot::generation`]). `None` for
+    /// a backup in the legacy format.
+    pub generation: Option<String>,
+}
+
+/// A new random generation identifier.
+fn new_generation() -> String {
+    hex::encode(rand::random::<[u8; 32]>())
+}
+
 /// A copy of a wallet's state for a VSS backup, taken by `vss_backup_snapshot` while holding the
 /// wallet. Uploading it ([`VssSnapshot::upload`]) doesn't need the wallet, so the wallet keeps
 /// working meanwhile.
@@ -884,6 +940,7 @@ pub struct VssSnapshot {
     data: Vec<u8>,
     taken_at: i128,
     wallet_dir: PathBuf,
+    generation: String,
 }
 
 impl std::fmt::Debug for VssSnapshot {
@@ -892,6 +949,7 @@ impl std::fmt::Debug for VssSnapshot {
             .field("bytes", &self.data.len())
             .field("taken_at", &self.taken_at)
             .field("wallet_dir", &self.wallet_dir)
+            .field("generation", &self.generation)
             .finish()
     }
 }
@@ -902,7 +960,15 @@ impl VssSnapshot {
             data,
             taken_at,
             wallet_dir,
+            generation: new_generation(),
         }
+    }
+
+    /// The random identifier this snapshot is published under. A caller that records it before
+    /// uploading can tell from [`VssBackupClient::get_backup_head`] whether an upload whose outcome
+    /// it never learned (a lost reply, a crash) was published.
+    pub fn generation(&self) -> &str {
+        &self.generation
     }
 
     /// Size of the compressed, not yet encrypted, snapshot in bytes.
@@ -919,7 +985,22 @@ impl VssSnapshot {
     /// a newer one meanwhile ([`VssBackupClient::upload_backup`]). Nothing is recorded in the
     /// wallet: pass the result to `vss_backup_mark_done`.
     pub async fn upload(self, client: &VssBackupClient) -> Result<UploadedVssSnapshot, Error> {
-        let server_version = client.upload_backup(self.data).await?;
+        client.check_upload(&self.data)?;
+        let replaces = client.get_backup_version().await?;
+        self.upload_replacing(client, replaces).await
+    }
+
+    /// [`VssSnapshot::upload`], replacing exactly version `replaces` of the store's backup
+    /// (`None`: the store must hold none). Fails with [`Error::VssVersionConflict`] if the store
+    /// moved on since the caller read that version.
+    pub async fn upload_replacing(
+        self,
+        client: &VssBackupClient,
+        replaces: Option<i64>,
+    ) -> Result<UploadedVssSnapshot, Error> {
+        let server_version = client
+            .publish_backup(self.data, self.generation, replaces)
+            .await?;
         Ok(UploadedVssSnapshot {
             taken_at: self.taken_at,
             wallet_dir: self.wallet_dir,
