@@ -62,7 +62,8 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
 
   test_features:
-    timeout-minutes: 30
+    # a build without a cache doesn't fit in 30 minutes
+    timeout-minutes: 45
     runs-on: ubuntu-latest
 
     steps:
