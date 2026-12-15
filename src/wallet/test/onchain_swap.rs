@@ -812,6 +812,123 @@ fn cancel_before_broadcast_leaves_state_unchanged() {
     assert_settled_balance(&taker, &asset_id, SWAP_RGB_AMOUNT);
 }
 
+fn sell_offer(maker: &mut Wallet, asset_id: &str) -> OnchainSwapOffer {
+    maker
+        .create_swap_offer(
+            rgb(asset_id, SWAP_RGB_AMOUNT),
+            btc(SWAP_BTC_PRICE),
+            SWAP_FEE,
+            None,
+            Some(PROXY_URL.to_string()),
+            0,
+            None,
+        )
+        .unwrap()
+}
+
+fn last_revealed_vanilla(wallet: &Wallet) -> Option<u32> {
+    wallet
+        .bdk_wallet()
+        .spk_index()
+        .last_revealed_index(KeychainKind::Internal)
+}
+
+#[test]
+#[parallel]
+fn freed_offer_address_is_handed_out_once() {
+    create_test_data_dir();
+    let mut maker = get_test_wallet(true, None);
+    let asset_id = "rgb:9giqbeZi-Cs6oZhu-V9SoNP~-c90osSp-1Ebv0G5-Mv~4CY0";
+
+    let first = sell_offer(&mut maker, asset_id);
+    let second = sell_offer(&mut maker, asset_id);
+    assert_ne!(first.maker_btc_address, second.maker_btc_address);
+    let revealed = last_revealed_vanilla(&maker);
+
+    // freeing twice must not hand it out twice
+    maker.swap_free_btc_address(&first).unwrap();
+    maker.swap_free_btc_address(&first).unwrap();
+    let third = sell_offer(&mut maker, asset_id);
+    assert_eq!(third.maker_btc_address, first.maker_btc_address);
+    assert_eq!(last_revealed_vanilla(&maker), revealed);
+    let fourth = sell_offer(&mut maker, asset_id);
+    assert_ne!(fourth.maker_btc_address, third.maker_btc_address);
+    assert_ne!(fourth.maker_btc_address, second.maker_btc_address);
+    assert_eq!(last_revealed_vanilla(&maker), revealed.map(|r| r + 1));
+
+    // the address of someone else's offer is ignored
+    let mut other = get_test_wallet(true, None);
+    let foreign = sell_offer(&mut other, asset_id);
+    maker.swap_free_btc_address(&foreign).unwrap();
+    let fifth = sell_offer(&mut maker, asset_id);
+    assert_ne!(fifth.maker_btc_address, foreign.maker_btc_address);
+
+    // only a swap that never went past its offer counts as bare
+    let swap_dir = swap_consignment_dir(maker.wallet_dir(), &fifth.swap_id);
+    assert!(swap_is_bare_offer(&swap_dir).unwrap());
+    fs::write(swap_dir.join("proposal.json"), "{}").unwrap();
+    assert!(!swap_is_bare_offer(&swap_dir).unwrap());
+}
+
+#[test]
+#[parallel]
+fn cancelled_offer_address_is_reused() {
+    initialize();
+
+    let (mut maker, maker_online) = get_funded_noutxo_wallet(true, None);
+    let (mut taker, taker_online) = get_funded_noutxo_wallet(true, None);
+    let asset_id = issue_swap_asset(
+        &mut maker,
+        maker_online,
+        "SREU",
+        "Swap Reuse",
+        SWAP_RGB_AMOUNT,
+    );
+
+    // renewing offers does not reveal new addresses, and live offers never share one
+    let mut live = [
+        sell_offer(&mut maker, &asset_id),
+        sell_offer(&mut maker, &asset_id),
+    ];
+    let revealed = last_revealed_vanilla(&maker);
+    for i in 0..10 {
+        let slot = i % live.len();
+        maker
+            .cancel_swap(maker_online, live[slot].swap_id.clone())
+            .unwrap();
+        live[slot] = sell_offer(&mut maker, &asset_id);
+        assert_ne!(live[0].maker_btc_address, live[1].maker_btc_address);
+        assert_eq!(last_revealed_vanilla(&maker), revealed);
+    }
+
+    // an offer that got to a proposal keeps its address
+    let taken = live[0].clone();
+    let request = taker
+        .accept_swap_offer(taker_online, taken.clone(), 0, false, vec![])
+        .unwrap();
+    maker
+        .accept_swap_request(maker_online, request, 0, false, vec![])
+        .unwrap();
+    maker
+        .cancel_swap(maker_online, taken.swap_id.clone())
+        .unwrap();
+    let next = sell_offer(&mut maker, &asset_id);
+    assert_ne!(next.maker_btc_address, taken.maker_btc_address);
+    assert_ne!(next.maker_btc_address, live[1].maker_btc_address);
+
+    // a freed address behind the last used one is not handed out again
+    maker
+        .cancel_swap(maker_online, live[1].swap_id.clone())
+        .unwrap();
+    let deposit = maker.get_address().unwrap();
+    fund_wallet(deposit);
+    mine(false);
+    maker.get_btc_balance(Some(maker_online), false).unwrap();
+    let after_deposit = sell_offer(&mut maker, &asset_id);
+    assert_ne!(after_deposit.maker_btc_address, live[1].maker_btc_address);
+    assert_ne!(after_deposit.maker_btc_address, next.maker_btc_address);
+}
+
 #[test]
 #[parallel]
 fn expired_unbroadcast_swap_is_cancelled() {

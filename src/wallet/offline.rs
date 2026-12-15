@@ -24,6 +24,9 @@ pub(crate) const SWAP_BROADCAST_FILE: &str = "broadcast.json";
 pub(crate) const SWAP_ACCEPTED_FILE: &str = "accepted.json";
 #[cfg(any(feature = "electrum", feature = "esplora"))]
 pub(crate) const SWAP_CANCELLED_EXTENSION: &str = "cancelled";
+/// Derivation indexes of the BTC addresses of offers cancelled before any proposal.
+#[cfg(any(feature = "electrum", feature = "esplora"))]
+const SWAP_FREE_BTC_INDEXES_FILE: &str = "swap_free_btc_indexes.json";
 
 const ASSET_ID_PREFIX: &str = "rgb:";
 
@@ -2844,6 +2847,52 @@ pub trait WalletOffline: WalletBackup {
 
     // ─── On-chain swap ─────────────────────────────────────────────────────────
 
+    /// Take the BTC address of a cancelled offer, if one can be handed out again.
+    ///
+    /// The fast vanilla sync covers every address from the last used to the last revealed one, so
+    /// a maker revealing a new address for each offer it renews would grow that range forever.
+    /// Addresses up to the last used one are dropped, since that sync may not cover them.
+    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    fn swap_take_free_btc_address(&mut self) -> Result<Option<BdkAddress>, Error> {
+        let mut free = swap_load_free_btc_indexes(self.wallet_dir())?;
+        if free.is_empty() {
+            return Ok(None);
+        }
+        let spk_index = self.bdk_wallet().spk_index();
+        let last_used = spk_index.last_used_index(KeychainKind::Internal);
+        let last_revealed = spk_index.last_revealed_index(KeychainKind::Internal);
+        free.retain(|i| last_used.is_none_or(|u| *i > u) && last_revealed.is_some_and(|r| *i <= r));
+        // the highest one: once it gets used, the range to sync is the shortest
+        let index = free.pop_last();
+        // saved before the address is handed out, so that it can't end up in two offers
+        swap_save_free_btc_indexes(self.wallet_dir(), &free)?;
+        Ok(index.map(|i| {
+            self.bdk_wallet()
+                .peek_address(KeychainKind::Internal, i)
+                .address
+        }))
+    }
+
+    /// Make the BTC address of a cancelled offer available to the next ones.
+    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    fn swap_free_btc_address(&self, offer: &OnchainSwapOffer) -> Result<(), Error> {
+        if self.wallet_data().reuse_addresses {
+            return Ok(());
+        }
+        let Some(address) = &offer.maker_btc_address else {
+            return Ok(());
+        };
+        let script = parse_address_str(address, self.bitcoin_network())?.script_pubkey();
+        let Some((KeychainKind::Internal, index)) =
+            self.bdk_wallet().spk_index().index_of_spk(script).copied()
+        else {
+            return Ok(());
+        };
+        let mut free = swap_load_free_btc_indexes(self.wallet_dir())?;
+        free.insert(index);
+        swap_save_free_btc_indexes(self.wallet_dir(), &free)
+    }
+
     #[cfg(any(feature = "electrum", feature = "esplora"))]
     fn create_swap_offer_impl(
         &mut self,
@@ -2876,7 +2925,10 @@ pub trait WalletOffline: WalletBackup {
             maker_rgb_script_pubkey_hex,
             maker_rgb_blinding,
         ) = if matches!(maker_receives.kind, OnchainSwapLegKind::Btc) {
-            let addr = self.get_new_addresses(KeychainKind::Internal, 1)?;
+            let addr = match self.swap_take_free_btc_address()? {
+                Some(addr) => addr,
+                None => self.get_new_addresses(KeychainKind::Internal, 1)?,
+            };
             (Some(addr.to_string()), None, None, None)
         } else {
             let script = self
@@ -3103,6 +3155,33 @@ pub(crate) fn swap_save_state<T: Serialize>(
     let serialized = serde_json::to_string(state).map_err(InternalError::from)?;
     fs::write(path, serialized)?;
     Ok(())
+}
+
+#[cfg(any(feature = "electrum", feature = "esplora"))]
+fn swap_load_free_btc_indexes(wallet_dir: &Path) -> Result<BTreeSet<u32>, Error> {
+    let path = wallet_dir.join(SWAP_FREE_BTC_INDEXES_FILE);
+    if !path.exists() {
+        return Ok(BTreeSet::new());
+    }
+    // an unreadable list only costs new addresses
+    Ok(serde_json::from_str(&fs::read_to_string(path)?).unwrap_or_default())
+}
+
+#[cfg(any(feature = "electrum", feature = "esplora"))]
+fn swap_save_free_btc_indexes(wallet_dir: &Path, free: &BTreeSet<u32>) -> Result<(), Error> {
+    let serialized = serde_json::to_string(free).map_err(InternalError::from)?;
+    fs::write(wallet_dir.join(SWAP_FREE_BTC_INDEXES_FILE), serialized)?;
+    Ok(())
+}
+
+/// Whether nothing beyond the offer was ever produced for a swap, so no transaction can pay it.
+#[cfg(any(feature = "electrum", feature = "esplora"))]
+pub(crate) fn swap_is_bare_offer(swap_dir: &Path) -> Result<bool, Error> {
+    let mut names = vec![];
+    for entry in fs::read_dir(swap_dir)? {
+        names.push(entry?.file_name());
+    }
+    Ok(names.len() == 1 && names[0] == SWAP_OFFER_FILE)
 }
 
 #[cfg(any(feature = "electrum", feature = "esplora"))]

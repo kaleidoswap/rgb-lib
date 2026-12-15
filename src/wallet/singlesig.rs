@@ -7,7 +7,7 @@ use super::offline::{
     SWAP_ACCEPTED_FILE, SWAP_BROADCAST_FILE, SWAP_CANCELLED_EXTENSION, SWAP_OFFER_FILE,
     SWAP_OUTGOING_FILE, SWAP_PROPOSAL_FILE, SWAP_REQUEST_FILE, SwapDirection, SwapOutgoingState,
     swap_build_psbt, swap_consignment_dir, swap_ensure_not_expired, swap_ensure_state_matches,
-    swap_invalid, swap_load_state, swap_mpc_entropy, swap_random_blinding,
+    swap_invalid, swap_is_bare_offer, swap_load_state, swap_mpc_entropy, swap_random_blinding,
     swap_require_rgb_destination, swap_restore_input_metadata, swap_save_state,
     swap_side_rgb_output_cost, swap_state_path, swap_validate_legs, swap_validate_proposal_psbt,
     swap_validate_proxy_url,
@@ -2253,7 +2253,19 @@ impl Wallet {
                 _ => return Err(Error::CannotFailBatchTransfer),
             }
         }
+        let bare_offer = if swap_is_bare_offer(&swap_dir)? {
+            Some(swap_load_state::<OnchainSwapOffer>(
+                self.wallet_dir(),
+                &swap_id,
+                SWAP_OFFER_FILE,
+            )?)
+        } else {
+            None
+        };
         fs::rename(&swap_dir, swap_dir.with_extension(SWAP_CANCELLED_EXTENSION))?;
+        if let Some(offer) = bare_offer {
+            self.swap_free_btc_address(&offer)?;
+        }
         info!(self.logger(), "Cancel swap completed");
         Ok(())
     }
