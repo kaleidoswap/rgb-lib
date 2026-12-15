@@ -39,6 +39,8 @@ jobs:
           retention-days: 7
 
   upload_coverage:
+    # needs the upstream CODECOV_TOKEN, which forks don't have
+    if: github.repository == 'RGB-Tools/rgb-lib'
     needs: test_and_coverage
     timeout-minutes: 10
     runs-on: ubuntu-latest
