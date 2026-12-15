@@ -9,9 +9,10 @@ use super::offline::{
     SWAP_REQUEST_FILE, SwapDirection, SwapInvalidationState, SwapOutgoingState, swap_build_psbt,
     swap_consignment_dir, swap_ensure_lock_time_current, swap_ensure_not_expired,
     swap_ensure_state_matches, swap_extra_funded_by, swap_input_to_outpoint, swap_invalid,
-    swap_load_state, swap_mpc_entropy, swap_random_blinding, swap_require_rgb_destination,
-    swap_restore_input_metadata, swap_save_state, swap_side_rgb_output_cost, swap_state_path,
-    swap_tx_fee, swap_validate_extra_outputs, swap_validate_legs, swap_validate_proposal_psbt,
+    swap_is_bare_offer, swap_load_state, swap_mpc_entropy, swap_random_blinding,
+    swap_require_rgb_destination, swap_restore_input_metadata, swap_save_state,
+    swap_side_rgb_output_cost, swap_state_path, swap_tx_fee, swap_validate_extra_outputs,
+    swap_validate_legs, swap_validate_proposal_psbt,
 };
 #[cfg(feature = "_online")]
 use super::online::{
@@ -2808,7 +2809,19 @@ impl Wallet {
                 }
             }
         } else {
+            let bare_offer = if swap_is_bare_offer(&swap_dir)? {
+                Some(swap_load_state::<OnchainSwapOffer>(
+                    self.wallet_dir(),
+                    &swap_id,
+                    SWAP_OFFER_FILE,
+                )?)
+            } else {
+                None
+            };
             self.swap_archive_cancelled(online, &swap_id)?;
+            if let Some(offer) = bare_offer {
+                self.swap_free_btc_address(&offer)?;
+            }
         }
         self.trigger_auto_backup();
         info!(self.logger(), "Cancel swap completed");
