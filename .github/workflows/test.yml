@@ -11,7 +11,8 @@ env:
 
 jobs:
   test_and_coverage:
-    timeout-minutes: 90
+    # the fork has more tests than upstream, they don't fit in 90 minutes
+    timeout-minutes: 120
     runs-on: ubuntu-latest
 
     steps:
