@@ -56,16 +56,16 @@ fn run_threshold_one(threshold_colored: u8, threshold_vanilla: u8) {
         .iter()
         .map(|c| c.account_xpub_colored.clone())
         .collect();
-    let root_keypair = KeyPair::new();
+    let root_key = PrivateKey::new();
     let cosigner_tokens: Vec<String> = cosigner_xpubs
         .iter()
-        .map(|xpub| create_token(&root_keypair, Role::Cosigner(xpub.clone()), None))
+        .map(|xpub| create_token(&root_key, Role::Cosigner(xpub.clone()), None))
         .collect();
     write_hub_config(
         &cosigner_xpubs,
         threshold_colored,
         threshold_vanilla,
-        root_keypair.public().to_bytes_hex(),
+        root_key.public().to_bytes_hex(),
         None,
     );
     restart_multisig_hub();
@@ -261,19 +261,19 @@ fn success() {
 
     // biscuit token setup
     // - roots
-    let root_keypair = KeyPair::new();
-    let root_public_key = root_keypair.public();
+    let root_key = PrivateKey::new();
+    let root_public_key = root_key.public();
     // - cosigners
     let mut cosigner_tokens = vec![];
     for cosigner_xpub in &cosigner_xpubs {
         cosigner_tokens.push(create_token(
-            &root_keypair,
+            &root_key,
             Role::Cosigner(cosigner_xpub.clone()),
             None,
         ));
     }
     // - watch-only
-    let wo_token = create_token(&root_keypair, Role::WatchOnly, None);
+    let wo_token = create_token(&root_key, Role::WatchOnly, None);
 
     // hub setup
     write_hub_config(
@@ -1302,19 +1302,19 @@ fn fail() {
 
     // biscuit token setup
     // - roots
-    let root_keypair = KeyPair::new();
-    let root_public_key = root_keypair.public();
+    let root_key = PrivateKey::new();
+    let root_public_key = root_key.public();
     // - cosigners
     let mut cosigner_tokens = vec![];
     for cosigner_xpub in &cosigner_xpubs {
         cosigner_tokens.push(create_token(
-            &root_keypair,
+            &root_key,
             Role::Cosigner(cosigner_xpub.clone()),
             None,
         ));
     }
     // - watch-only
-    let wo_token = create_token(&root_keypair, Role::WatchOnly, None);
+    let wo_token = create_token(&root_key, Role::WatchOnly, None);
 
     // hub setup
     write_hub_config(
@@ -1517,7 +1517,7 @@ fn fail() {
     let mut wlt_badtoken_multisig =
         get_test_ms_wallet(&multisig_wlt_keys, format!("{random_str}_badtoken"));
     let expired_token = create_token(
-        &root_keypair,
+        &root_key,
         Role::Cosigner(cosigner_xpubs[0].clone()),
         Some(SystemTime::now() - Duration::from_secs(1)),
     );
@@ -1532,7 +1532,7 @@ fn fail() {
     // token for cosigner not in hub config
     let wlt_badtoken_keys = generate_keys(bitcoin_network, WitnessVersion::Taproot);
     let invalid_cosigner_token = create_token(
-        &root_keypair,
+        &root_key,
         Role::Cosigner(wlt_badtoken_keys.account_xpub_colored),
         None,
     );
@@ -1540,11 +1540,7 @@ fn fail() {
     assert_matches!(err, Error::MultisigHubService { details: d } if d == "Missing or invalid credentials");
 
     // token with no xpub nor role
-    let invalid_token = biscuit!("")
-        .build(&root_keypair)
-        .unwrap()
-        .to_base64()
-        .unwrap();
+    let invalid_token = biscuit!("").build(&root_key).unwrap().to_base64().unwrap();
     let err = ms_go_online_res(&mut wlt_badtoken_multisig, &invalid_token).unwrap_err();
     assert_matches!(err, Error::MultisigHubService { details: d } if d == "Missing or invalid credentials");
 
@@ -1754,7 +1750,7 @@ fn offline() {
 
     let result = wallet.issue_asset_ifa(
         fake_online,
-        "T".into(),
+        Some("T".into()),
         "n".into(),
         0,
         vec![1],
@@ -1842,12 +1838,12 @@ fn send_to_oneself() {
         .collect();
 
     // biscuit token setup
-    let root_keypair = KeyPair::new();
-    let root_public_key = root_keypair.public();
+    let root_key = PrivateKey::new();
+    let root_public_key = root_key.public();
     let mut cosigner_tokens = vec![];
     for cosigner_xpub in &cosigner_xpubs {
         cosigner_tokens.push(create_token(
-            &root_keypair,
+            &root_key,
             Role::Cosigner(cosigner_xpub.clone()),
             None,
         ));
@@ -2026,17 +2022,37 @@ fn send_to_oneself() {
     // no blocks until the receive transfers have been checked in status WaitingConfirmations
     let guard = stop_mining();
     let op_init_rgb = wlt_1.send_init(recipient_map);
-    operation_complete::<SendRgbHandler>(
+    let send_txid = psbt_txid(&op_init_rgb.psbt);
+    // send_init calls send_begin with dry_run=true, which saves no send transfers: each party
+    // saves them when it executes the approved operation
+    operation_complete_with_hook::<SendRgbHandler>(
         op_init_rgb.operation_idx,
         &mut [&mut wlt_1, &mut wlt_2],
         &mut [],
         &mut [&mut wlt_3],
         true,
+        |ackers, _, others| {
+            // the last acker has executed the operation, posting the consignment: the parties
+            // that are still to execute it accept the consignment when refreshing, which sets
+            // the send txid on their receive transfers before their send transfers are saved
+            let check_receive_only = |party: &mut MultisigParty| {
+                party.refresh_result(None, &[]).unwrap();
+                let batch_transfers = party.db_batch_transfers_filtered(&send_txid);
+                assert_eq!(batch_transfers.len(), 2);
+                assert!(batch_transfers.iter().all(|bt| bt.incoming));
+            };
+            check_receive_only(ackers[0]);
+            check_receive_only(others[0]);
+        },
     );
+    // each party has saved the send transfers, alongside the receive ones with the same txid
+    for party in [&wlt_1, &wlt_2, &wlt_3] {
+        let batch_transfers = party.db_batch_transfers_filtered(&send_txid);
+        assert_eq!(batch_transfers.iter().filter(|bt| bt.incoming).count(), 2);
+        assert_eq!(batch_transfers.iter().filter(|bt| !bt.incoming).count(), 1);
+    }
     // operation_complete calls refresh for all parties (via sync_with_hub),
     // so the receive transfers are now in WaitingConfirmations status
-    //
-    // send_init calls send_begin with dry_run=true so there are no send transfers yet
     check_transfer_status(
         &[&wlt_1, &wlt_2, &wlt_3],
         &[Some(&nia_asset.asset_id)],
@@ -2133,12 +2149,12 @@ fn send_post_error() {
         .collect();
 
     // biscuit token setup
-    let root_keypair = KeyPair::new();
-    let root_public_key = root_keypair.public();
+    let root_key = PrivateKey::new();
+    let root_public_key = root_key.public();
     let mut cosigner_tokens = vec![];
     for cosigner_xpub in &cosigner_xpubs {
         cosigner_tokens.push(create_token(
-            &root_keypair,
+            &root_key,
             Role::Cosigner(cosigner_xpub.clone()),
             None,
         ));
@@ -2331,17 +2347,17 @@ fn mint_refused() {
         .collect();
 
     // biscuit token setup
-    let root_keypair = KeyPair::new();
-    let root_public_key = root_keypair.public();
+    let root_key = PrivateKey::new();
+    let root_public_key = root_key.public();
     let mut cosigner_tokens = vec![];
     for cosigner_xpub in &cosigner_xpubs {
         cosigner_tokens.push(create_token(
-            &root_keypair,
+            &root_key,
             Role::Cosigner(cosigner_xpub.clone()),
             None,
         ));
     }
-    let wo_token = create_token(&root_keypair, Role::WatchOnly, None);
+    let wo_token = create_token(&root_key, Role::WatchOnly, None);
 
     // hub setup
     write_hub_config(

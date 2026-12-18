@@ -740,7 +740,7 @@ impl OperationHandler for SendRgbHandler {
     type Details = SendDetails;
 
     fn extract_details(files: &[FileResponse]) -> Result<Self::Details, Error> {
-        let fascia_path = extract_fascia_path(files)?;
+        let fascia_path = Some(extract_fascia_path(files)?);
         let info_batch_transfer = InfoBatchTransfer::extract_from_files(files)?;
         if !info_batch_transfer.is_operation(&TypeOfTransition::Transfer) {
             return Err(Error::MultisigUnexpectedData {
@@ -814,7 +814,7 @@ impl OperationHandler for InflateHandler {
     type Details = InflateDetails;
 
     fn extract_details(files: &[FileResponse]) -> Result<Self::Details, Error> {
-        let fascia_path = extract_fascia_path(files)?;
+        let fascia_path = Some(extract_fascia_path(files)?);
         let info_batch_transfer = InfoBatchTransfer::extract_from_files(files)?;
         if !info_batch_transfer.is_operation(&TypeOfTransition::Inflate) {
             return Err(Error::MultisigUnexpectedData {
@@ -894,7 +894,7 @@ impl OperationHandler for BurnHandler {
     type Details = BurnDetails;
 
     fn extract_details(files: &[FileResponse]) -> Result<Self::Details, Error> {
-        let fascia_path = extract_fascia_path(files)?;
+        let fascia_path = Some(extract_fascia_path(files)?);
         let info_batch_transfer = InfoBatchTransfer::extract_from_files(files)?;
         if !info_batch_transfer.is_operation(&TypeOfTransition::Burn) {
             return Err(Error::MultisigUnexpectedData {
@@ -1512,6 +1512,8 @@ impl MultisigWallet {
     /// Issue a new RGB IFA asset with the provided `ticker`, `name`, `precision`, `amounts` and
     /// `inflation_amounts`, post the issuance to the hub and return the asset.
     ///
+    /// The `ticker` is optional and, if provided, can contain any Unicode characters, up to 16.
+    ///
     /// At least 1 amount needs to be provided and the sum of all amounts cannot exceed the maximum
     /// `u64` value.
     ///
@@ -1526,7 +1528,7 @@ impl MultisigWallet {
     pub fn issue_asset_ifa(
         &self,
         online: Online,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         amounts: Vec<u64>,
@@ -2412,15 +2414,28 @@ impl MultisigWallet {
         let psbt = match post_data {
             PostData::Psbt(psbt) => psbt,
             PostData::BeginOperationData(begin_operation_data) => {
-                let fascia_path = begin_operation_data.transfer_dir.join(FASCIA_FILE);
-                files.push((FileType::Fascia, FileSource::Path(fascia_path)));
+                files.push((
+                    FileType::Fascia,
+                    FileSource::Bytes(fascia_to_bytes(&begin_operation_data.fascia)?),
+                ));
                 // the send consignment is fully determined by begin-time data, so
                 // attach it already now to let cosigners access it from the hub
                 if matches!(operation_type, OperationType::SendRgb) {
-                    let (_, transfer_dir, info_contents, fascia) =
-                        self.get_transfer_end_data(&begin_operation_data.psbt)?;
-                    self.gen_consignments(txn, &fascia, &info_contents.transfers, &transfer_dir)?;
-                    for asset_id in info_contents.transfers.keys() {
+                    let txid = begin_operation_data
+                        .psbt
+                        .unsigned_tx
+                        .compute_txid()
+                        .to_string();
+                    let transfer_dir = self.get_transfer_dir(&txid);
+                    create_dir_synced(&transfer_dir)?;
+                    let transfers = &begin_operation_data.info_batch_transfer.transfers;
+                    self.gen_consignments(
+                        txn,
+                        &begin_operation_data.fascia,
+                        transfers,
+                        &transfer_dir,
+                    )?;
+                    for asset_id in transfers.keys() {
                         let consignment_path = self
                             .get_asset_transfer_dir(&transfer_dir, asset_id)
                             .join(CONSIGNMENT_FILE.as_str());

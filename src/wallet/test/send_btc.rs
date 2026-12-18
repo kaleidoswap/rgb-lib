@@ -328,7 +328,7 @@ fn begin_reservation_interactions() {
         .expect("broadcast tx should show up");
     assert!(matches!(entry.transaction_type, TransactionType::SendBtc));
 
-    // dry_run=true begin does not create reservations/wallet_transaction row up-front
+    // dry_run=true begin does not create reservations nor the wallet_transaction row
     let unsigned_psbt_str = party
         .wallet
         .send_btc_begin(
@@ -344,7 +344,7 @@ fn begin_reservation_interactions() {
     let unsigned_psbt = Psbt::from_str(&unsigned_psbt_str).unwrap();
     let psbt_txid = unsigned_psbt.unsigned_tx.compute_txid().to_string();
 
-    // no reservations, no wallet_transaction row yet
+    // no reservations, no wallet_transaction row
     assert!(party.db_reserved_txos().is_empty());
     assert!(
         party
@@ -353,20 +353,16 @@ fn begin_reservation_interactions() {
     );
     assert!(party.wallet.list_pending_vanilla_txs().unwrap().is_empty());
 
-    // end still creates the SendBtc row after broadcast (for list_transactions)
+    // so the end refuses its PSBT, and saves nothing either
     let signed_psbt = party.wallet.sign_psbt(unsigned_psbt_str, None).unwrap();
-    let end_txid = party
-        .wallet
-        .send_btc_end(party.online, signed_psbt)
-        .unwrap();
-    assert_eq!(end_txid, psbt_txid);
+    let result = party.wallet.send_btc_end(party.online, signed_psbt);
+    assert_matches!(result, Err(Error::UnknownTransfer { txid }) if txid == psbt_txid);
     assert!(party.db_reserved_txos().is_empty());
-    let wts: Vec<_> = party
-        .db_wallet_transactions()
-        .into_iter()
-        .filter(|wt| wt.txid == psbt_txid && wt.r#type == WalletTransactionType::SendBtc)
-        .collect();
-    assert_eq!(wts.len(), 1);
+    assert!(
+        party
+            .db_wallet_transaction_with_reserved_txos_by_txid(&psbt_txid)
+            .is_none()
+    );
 }
 
 #[cfg(feature = "electrum")]
@@ -455,7 +451,7 @@ fn full_send_btc_leaves_no_pending() {
     let mut party = get_funded_party!();
     let mut rcv_party = get_empty_party!();
 
-    // a full send_btc (which uses dry_run=true internally) leaves no pending entry
+    // a full send_btc leaves no pending entry
     let _ = party.send_btc(&rcv_party.get_address(), 1000);
     assert!(party.wallet.list_pending_vanilla_txs().unwrap().is_empty());
 }
@@ -568,7 +564,7 @@ fn many_begin() {
             vec![(address_1.clone(), 1000), (address_2.clone(), 2000)],
             FEE_RATE,
             false,
-            true,
+            false,
             None,
             vec![Outpoint::from(kept)],
         )

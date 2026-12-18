@@ -1011,7 +1011,7 @@ impl From<RgbRejectListInfo> for RgbLibRgbRejectListInfo {
 }
 pub struct AssetIFA {
     pub asset_id: String,
-    pub ticker: String,
+    pub ticker: Option<String>,
     pub name: String,
     pub details: Option<String>,
     pub precision: u8,
@@ -1045,7 +1045,7 @@ impl From<RgbLibAssetIFA> for AssetIFA {
 }
 pub struct AssetBFA {
     pub asset_id: String,
-    pub ticker: String,
+    pub ticker: Option<String>,
     pub name: String,
     pub details: Option<String>,
     pub precision: u8,
@@ -2331,7 +2331,7 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     fn issue_asset_ifa(
         &self,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         amounts: Vec<u64>,
@@ -2359,7 +2359,7 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     fn issue_asset_bfa(
         &self,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         mint_rights: u8,
@@ -3103,7 +3103,7 @@ impl MultisigWallet {
     fn issue_asset_ifa(
         &self,
         online: Online,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         amounts: Vec<u64>,

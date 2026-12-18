@@ -52,18 +52,21 @@ fn inspect_send_schema_rules(
             MIN_CONFIRMATIONS,
             default_send_expiration(),
             Some(PROXY_ENDPOINT.clone()),
-            true,
+            false,
             None,
         )
         .unwrap();
-    inspect_schema_rules(
+    let transition_types = inspect_schema_rules(
         party,
         &res.psbt,
-        &res.details.fascia_path,
+        res.details.fascia_path.as_ref().unwrap(),
         res.details.entropy,
         asset_id,
         AssetSchema::Bfa,
-    )
+    );
+    // the send was only begun to inspect it
+    assert!(party.fail_transfers_single(res.batch_transfer_idx.unwrap()));
+    transition_types
 }
 
 #[cfg(feature = "electrum")]
@@ -335,7 +338,7 @@ fn success() {
     assert_eq!(bfa_assets.len(), 1);
     let rcv_asset = bfa_assets.last().unwrap();
     assert_eq!(rcv_asset.asset_id, asset.asset_id);
-    assert_eq!(rcv_asset.ticker, TICKER);
+    assert_eq!(rcv_asset.ticker.as_deref(), Some(TICKER));
     assert_eq!(rcv_asset.name, NAME);
     assert_eq!(rcv_asset.precision, PRECISION);
     assert_eq!(
@@ -2282,7 +2285,7 @@ fn fail() {
     let asset_wrong_chain = party
         .wlt()
         .issue_asset_bfa(
-            TICKER.to_string(),
+            Some(TICKER.to_string()),
             NAME.to_string(),
             PRECISION,
             2,

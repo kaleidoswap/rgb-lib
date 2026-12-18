@@ -609,7 +609,7 @@ fn begin_excluding() {
             None,
             FEE_RATE,
             false,
-            true,
+            false,
             vec![Outpoint::from(kept)],
         )
         .unwrap();
