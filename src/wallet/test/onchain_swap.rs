@@ -44,6 +44,111 @@ fn rgb(asset_id: &str, amount: u64) -> OnchainSwapLeg {
     }
 }
 
+// The public BFA scenario E has one mint secured by an Ethereum lock. A wallet receiving
+// that history in a swap must verify the lock before adding the contract to its stock.
+#[cfg(feature = "esplora")]
+#[test]
+fn swap_history_checks_finalized_mint_lock() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let bytes = include_bytes!("../../../tests/fixtures/bfa-swap/consignment.rgb");
+    let consignment = RgbTransfer::load(&bytes[..]).unwrap();
+    let asset_id = consignment.contract_id().to_string();
+    let history = OnchainSwapAssetHistory {
+        asset_id: asset_id.clone(),
+        consignment: general_purpose::STANDARD.encode(bytes),
+        recipient_id: "swap-history-test".to_string(),
+    };
+    MOCK_CHAIN_TXS.with_borrow_mut(|txs| {
+        for bundle in consignment.bundled_witnesses() {
+            txs.insert(bundle.witness_id().to_string(), (bundle.tx.clone(), 1));
+        }
+    });
+    let mut server = mockito::Server::new();
+    let genesis_hash = bdk_wallet::bitcoin::blockdata::constants::genesis_block(
+        bdk_wallet::bitcoin::Network::Regtest,
+    )
+    .block_hash();
+    let _genesis = server
+        .mock("GET", "/block-height/0")
+        .with_body(genesis_hash.to_string())
+        .create();
+    let locked = Arc::new(AtomicBool::new(false));
+    let rpc_locked = Arc::clone(&locked);
+    let _rpc = server
+        .mock("POST", "/")
+        .with_body_from_request(move |req| {
+            let request: serde_json::Value = serde_json::from_slice(req.body().unwrap()).unwrap();
+            let result = match request["method"].as_str().unwrap() {
+                "eth_chainId" => serde_json::json!("0x1"),
+                "eth_getBlockByNumber" => {
+                    assert_eq!(request["params"][0], "finalized");
+                    serde_json::json!({"number": "0x10"})
+                }
+                "eth_call" => {
+                    assert_eq!(request["params"][1], "0x10");
+                    let block_plus_one = u8::from(rpc_locked.load(Ordering::SeqCst)) * 2;
+                    serde_json::json!(format!("0x{block_plus_one:064x}"))
+                }
+                method => panic!("unexpected RPC method {method}"),
+            };
+            serde_json::to_vec(
+                &serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
+            )
+            .unwrap()
+        })
+        .create();
+
+    let dir = tempfile::tempdir().unwrap();
+    let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+    let mut wallet = Wallet::new(
+        get_test_wallet_data(dir.path().to_str().unwrap()),
+        SinglesigKeys::from_keys(&keys, None),
+    )
+    .unwrap();
+    let mut options = test_go_online_options(None);
+    options.indexer_config = IndexerConfig::Esplora { url: server.url() };
+    options.evm_chains.clear();
+    wallet.go_online(options.clone()).unwrap();
+    let import = |wallet: &Wallet| -> Result<(), Error> {
+        let txn = wallet.database().begin_transaction()?;
+        super::super::online::swap_import_asset_history(
+            wallet,
+            &txn,
+            &history,
+            &rgb(&asset_id, 1),
+        )?;
+        txn.commit()?;
+        Ok(())
+    };
+    assert_matches!(import(&wallet), Err(Error::NoEvmRpcUrl { chain_id: 1 }));
+    options.evm_chains = test_evm_chains(HashMap::from([(1, server.url())]));
+    wallet.go_online(options).unwrap();
+    assert_matches!(import(&wallet), Err(Error::MintLockNotFound { .. }));
+    assert!(
+        wallet
+            .list_assets(vec![AssetSchema::Bfa])
+            .unwrap()
+            .bfa
+            .unwrap()
+            .is_empty()
+    );
+
+    locked.store(true, Ordering::SeqCst);
+    import(&wallet).unwrap();
+    assert_eq!(
+        wallet
+            .list_assets(vec![AssetSchema::Bfa])
+            .unwrap()
+            .bfa
+            .unwrap()[0]
+            .asset_id,
+        asset_id
+    );
+    MOCK_CHAIN_TXS.with_borrow_mut(|txs| txs.clear());
+}
+
 #[test]
 #[parallel]
 fn maker_taker_rgb_for_btc_balances() {
@@ -1619,6 +1724,121 @@ fn cancel_before_broadcast_leaves_state_unchanged() {
     refresh_settled(&mut taker, taker_online);
     assert_settled_balance(&maker, &asset_id, 0);
     assert_settled_balance(&taker, &asset_id, SWAP_RGB_AMOUNT);
+}
+
+fn sell_offer(maker: &mut Wallet, asset_id: &str) -> OnchainSwapOffer {
+    maker
+        .create_swap_offer(
+            rgb(asset_id, SWAP_RGB_AMOUNT),
+            btc(SWAP_BTC_PRICE),
+            SWAP_FEE,
+            None,
+            vec![],
+        )
+        .unwrap()
+}
+
+fn last_revealed_vanilla(wallet: &Wallet) -> Option<u32> {
+    wallet
+        .bdk_wallet()
+        .spk_index()
+        .last_revealed_index(KeychainKind::Internal)
+}
+
+#[test]
+#[parallel]
+fn freed_offer_address_is_handed_out_once() {
+    create_test_data_dir();
+    let mut maker = get_test_wallet(true, None);
+    let asset_id = "rgb:9giqbeZi-Cs6oZhu-V9SoNP~-c90osSp-1Ebv0G5-Mv~4CY0";
+
+    let first = sell_offer(&mut maker, asset_id);
+    let second = sell_offer(&mut maker, asset_id);
+    assert_ne!(first.maker_btc_address, second.maker_btc_address);
+    let revealed = last_revealed_vanilla(&maker);
+
+    // freeing twice must not hand it out twice
+    maker.swap_free_btc_address(&first).unwrap();
+    maker.swap_free_btc_address(&first).unwrap();
+    let third = sell_offer(&mut maker, asset_id);
+    assert_eq!(third.maker_btc_address, first.maker_btc_address);
+    assert_eq!(last_revealed_vanilla(&maker), revealed);
+    let fourth = sell_offer(&mut maker, asset_id);
+    assert_ne!(fourth.maker_btc_address, third.maker_btc_address);
+    assert_ne!(fourth.maker_btc_address, second.maker_btc_address);
+    assert_eq!(last_revealed_vanilla(&maker), revealed.map(|r| r + 1));
+
+    // the address of someone else's offer is ignored
+    let mut other = get_test_wallet(true, None);
+    let foreign = sell_offer(&mut other, asset_id);
+    maker.swap_free_btc_address(&foreign).unwrap();
+    let fifth = sell_offer(&mut maker, asset_id);
+    assert_ne!(fifth.maker_btc_address, foreign.maker_btc_address);
+
+    // only a swap that never went past its offer counts as bare
+    let swap_dir = swap_consignment_dir(maker.wallet_dir(), &fifth.swap_id);
+    assert!(swap_is_bare_offer(&swap_dir).unwrap());
+    fs::write(swap_dir.join("proposal.json"), "{}").unwrap();
+    assert!(!swap_is_bare_offer(&swap_dir).unwrap());
+}
+
+#[test]
+#[parallel]
+fn cancelled_offer_address_is_reused() {
+    initialize();
+
+    let (mut maker, maker_online) = get_funded_noutxo_wallet(true, None);
+    let (mut taker, taker_online) = get_funded_noutxo_wallet(true, None);
+    let asset_id = issue_swap_asset(
+        &mut maker,
+        maker_online,
+        "SREU",
+        "Swap Reuse",
+        SWAP_RGB_AMOUNT,
+    );
+
+    // renewing offers does not reveal new addresses, and live offers never share one
+    let mut live = [
+        sell_offer(&mut maker, &asset_id),
+        sell_offer(&mut maker, &asset_id),
+    ];
+    let revealed = last_revealed_vanilla(&maker);
+    for i in 0..10 {
+        let slot = i % live.len();
+        maker
+            .cancel_swap(maker_online, live[slot].swap_id.clone())
+            .unwrap();
+        live[slot] = sell_offer(&mut maker, &asset_id);
+        assert_ne!(live[0].maker_btc_address, live[1].maker_btc_address);
+        assert_eq!(last_revealed_vanilla(&maker), revealed);
+    }
+
+    // an offer that got to a proposal keeps its address
+    let taken = live[0].clone();
+    let request = taker
+        .accept_swap_offer(taker_online, taken.clone(), 0, false, vec![])
+        .unwrap();
+    maker
+        .accept_swap_request(maker_online, request, 0, false, vec![])
+        .unwrap();
+    maker
+        .cancel_swap(maker_online, taken.swap_id.clone())
+        .unwrap();
+    let next = sell_offer(&mut maker, &asset_id);
+    assert_ne!(next.maker_btc_address, taken.maker_btc_address);
+    assert_ne!(next.maker_btc_address, live[1].maker_btc_address);
+
+    // a freed address behind the last used one is not handed out again
+    maker
+        .cancel_swap(maker_online, live[1].swap_id.clone())
+        .unwrap();
+    let deposit = maker.get_address().unwrap();
+    fund_wallet(deposit);
+    mine(false);
+    maker.get_btc_balance(Some(maker_online), false).unwrap();
+    let after_deposit = sell_offer(&mut maker, &asset_id);
+    assert_ne!(after_deposit.maker_btc_address, live[1].maker_btc_address);
+    assert_ne!(after_deposit.maker_btc_address, next.maker_btc_address);
 }
 
 #[test]
