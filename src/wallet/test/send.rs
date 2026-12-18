@@ -12968,6 +12968,7 @@ fn hostile_sender_proxy_released_tx() {
             MIN_CONFIRMATIONS,
             default_send_expiration(),
             Some(sender_endpoint),
+            None,
         )
         .unwrap()
         .txid;
@@ -13101,6 +13102,7 @@ fn hostile_sender_proxy_released_tx_donation() {
             MIN_CONFIRMATIONS,
             default_send_expiration(),
             Some(sender_endpoint),
+            None,
         )
         .unwrap()
         .txid;
@@ -17041,6 +17043,7 @@ fn begin_including() {
     // what was moved to the change can be spent again
     let inputs = dry_run(&mut party, AMOUNT * 6 - amount, &[], &[]).unwrap();
     assert!(inputs.contains(&small));
+}
 
 #[cfg(feature = "electrum")]
 #[test]
