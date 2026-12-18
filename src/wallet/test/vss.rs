@@ -794,3 +794,132 @@ fn vss_backup_failure_preserves_backup_required() {
         "backup_required must remain true after a failed vss_backup"
     );
 }
+
+/// An offline state change: reveal an address (persisted in the wallet's database) and record it
+/// as a change a backup must cover. Returns the address.
+fn change_offline(wallet: &mut Wallet) -> String {
+    let address = wallet.get_address().unwrap();
+    let txn = wallet.database().begin_transaction().unwrap();
+    wallet.update_backup_info(&txn, false).unwrap();
+    txn.commit().unwrap();
+    address
+}
+
+#[test]
+#[parallel]
+fn snapshot_upload_mark_done() {
+    // services are unnecessary here but this prevents removal of the test dir during execution
+    initialize();
+    let server = crate::wallet::vss::publication_tests::MockVss::new();
+
+    let mut wallet = get_test_wallet(true, None);
+    let revealed = change_offline(&mut wallet);
+    assert!(wallet.backup_info().unwrap());
+
+    // taking the snapshot records nothing
+    let snapshot = wallet.vss_backup_snapshot().unwrap();
+    assert!(!snapshot.is_empty());
+    assert!(wallet.backup_info().unwrap());
+
+    // uploading runs without the wallet, and records nothing either
+    let client = Arc::clone(&server.client);
+    let uploaded = std::thread::spawn(move || client.handle().block_on(snapshot.upload(&client)))
+        .join()
+        .unwrap()
+        .unwrap();
+    assert_eq!(uploaded.server_version(), 1);
+    assert!(wallet.backup_info().unwrap());
+
+    // once recorded, no backup is due
+    wallet.vss_backup_mark_done(&uploaded).unwrap();
+    assert!(!wallet.backup_info().unwrap());
+
+    // the store restores the wallet as it was when the snapshot was taken
+    let restore_dir = get_restore_dir_path(Some("vss_snapshot"));
+    let _ = std::fs::remove_dir_all(&restore_dir);
+    let restored_dir = server
+        .client
+        .handle()
+        .block_on(restore_from_vss(
+            server.config.clone(),
+            restore_dir.to_str().unwrap(),
+        ))
+        .unwrap();
+    assert_eq!(
+        restored_dir.file_name(),
+        wallet.get_wallet_dir().file_name()
+    );
+    let mut wallet_data = wallet.get_wallet_data();
+    let keys = wallet.get_keys();
+    drop(wallet);
+    wallet_data.data_dir = restore_dir.to_str().unwrap().to_string();
+    let mut restored = Wallet::new(wallet_data, keys).unwrap();
+    // the restored wallet knows the address revealed before the snapshot, so it moves past it
+    assert_ne!(restored.get_address().unwrap(), revealed);
+}
+
+#[test]
+#[parallel]
+fn snapshot_counts_from_when_it_was_taken() {
+    // services are unnecessary here but this prevents removal of the test dir during execution
+    initialize();
+    let server = crate::wallet::vss::publication_tests::MockVss::new();
+    let client = Arc::clone(&server.client);
+
+    let mut wallet = get_test_wallet(true, None);
+    change_offline(&mut wallet);
+    let snapshot = wallet.vss_backup_snapshot().unwrap();
+    // a change made while the snapshot is being uploaded
+    change_offline(&mut wallet);
+    let uploaded = client.handle().block_on(snapshot.upload(&client)).unwrap();
+    wallet.vss_backup_mark_done(&uploaded).unwrap();
+    assert!(wallet.backup_info().unwrap());
+
+    // recording an older upload doesn't undo a newer backup
+    client
+        .handle()
+        .block_on(wallet.vss_backup(&client))
+        .unwrap();
+    assert!(!wallet.backup_info().unwrap());
+    wallet.vss_backup_mark_done(&uploaded).unwrap();
+    assert!(!wallet.backup_info().unwrap());
+}
+
+#[test]
+#[parallel]
+fn snapshot_of_another_wallet_is_refused() {
+    // services are unnecessary here but this prevents removal of the test dir during execution
+    initialize();
+    let server = crate::wallet::vss::publication_tests::MockVss::new();
+    let client = Arc::clone(&server.client);
+
+    let mut wallet = get_test_wallet(true, None);
+    change_offline(&mut wallet);
+    let mut other = get_test_wallet(true, None);
+    change_offline(&mut other);
+    let snapshot = other.vss_backup_snapshot().unwrap();
+    let uploaded = client.handle().block_on(snapshot.upload(&client)).unwrap();
+    let result = wallet.vss_backup_mark_done(&uploaded);
+    assert_matches!(result, Err(Error::Internal { details }) if details.contains("another wallet"));
+    assert!(wallet.backup_info().unwrap());
+}
+
+#[test]
+#[parallel]
+fn failed_upload_records_nothing() {
+    // services are unnecessary here but this prevents removal of the test dir during execution
+    initialize();
+    let mut wallet = get_test_wallet(true, None);
+    change_offline(&mut wallet);
+
+    let (signing_key, store_id) = generate_test_keys();
+    let config = VssBackupConfig::new(
+        "http://127.0.0.1:19999/vss".to_string(), // nothing listening here
+        store_id,
+        signing_key,
+    );
+    let client = VssBackupClient::new(config).unwrap();
+    let snapshot = wallet.vss_backup_snapshot().unwrap();
+    assert!(client.handle().block_on(snapshot.upload(&client)).is_err());
+    assert!(wallet.backup_info().unwrap());
+}
