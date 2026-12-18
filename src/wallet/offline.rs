@@ -3341,6 +3341,24 @@ pub trait WalletOffline: WalletBackup {
     fn inspect_psbt_impl(&self, psbt: &str) -> Result<PsbtInspection, Error> {
         // check request data validity
         let psbt = Psbt::from_str(psbt)?;
+        let validate_amount = |total: BdkAmount, amount: BdkAmount| {
+            // both the previous total and each amount are bounded before adding them
+            if amount > BdkAmount::MAX_MONEY || total + amount > BdkAmount::MAX_MONEY {
+                return Err(Error::InvalidPsbt {
+                    details: s!("input/output amounts and totals must not exceed MAX_MONEY"),
+                });
+            }
+            Ok(total + amount)
+        };
+        psbt.inputs
+            .iter()
+            .filter_map(|input| input.witness_utxo.as_ref().map(|utxo| utxo.value))
+            .try_fold(BdkAmount::ZERO, validate_amount)?;
+        psbt.unsigned_tx
+            .output
+            .iter()
+            .map(|output| output.value)
+            .try_fold(BdkAmount::ZERO, validate_amount)?;
 
         // collect PSBT inputs
         let mut inputs = Vec::new();
@@ -3403,7 +3421,7 @@ pub trait WalletOffline: WalletBackup {
             outputs,
             total_input_sat,
             total_output_sat,
-            fee_sat: total_input_sat.saturating_sub(total_output_sat),
+            fee_sat: total_input_sat.checked_sub(total_output_sat),
             signature_count: self.psbt_signature_count(&psbt)?,
             size_vbytes: psbt.unsigned_tx.vsize() as u64,
         })
@@ -3446,22 +3464,35 @@ pub trait WalletOffline: WalletBackup {
             .iter()
             .map(|input| BdkOutPoint::new(input.previous_output.txid, input.previous_output.vout))
             .collect();
+        // an output on an outpoint of another transaction is the wallet's only if the wallet
+        // can still spend it: not if the outpoint is spent, by this transaction or another one,
+        // as the state allocated to it would be lost. The spent flag comes from the DB, so it is
+        // only as recent as the last sync. A TXO that doesn't exist yet is still the wallet's:
+        // its transaction is not broadcast or confirmed yet, or it was replaced (a receive whose
+        // sender replaced the transaction, see drop_db_txos_of_replaced_txs)
         let is_revealed_seal_ours = |txid: TxPtr, vout: u32| -> bool {
-            if txid == TxPtr::WitnessTx {
-                psbt.unsigned_tx
+            match txid {
+                TxPtr::WitnessTx => psbt
+                    .unsigned_tx
                     .output
                     .get(vout as usize)
                     .map(|output| self.bdk_wallet().is_mine(output.script_pubkey.clone()))
-                    .unwrap_or(false)
-            } else {
-                let outpoint = Outpoint {
-                    txid: txid.to_string(),
-                    vout,
-                };
-                txn.get_txo(&outpoint).unwrap_or(None).is_some()
+                    .unwrap_or(false),
+                TxPtr::Txid(txid) => {
+                    if prev_outputs.contains(&BdkOutPoint::new(txid, vout)) {
+                        return false;
+                    }
+                    let outpoint = Outpoint {
+                        txid: txid.to_string(),
+                        vout,
+                    };
+                    txn.get_txo(&outpoint)
+                        .unwrap_or(None)
+                        .is_some_and(|txo| !txo.spent)
+                }
             }
         };
-        fascia_inspection(
+        let inspection = fascia_inspection(
             &psbt,
             &fascia,
             entropy,
@@ -3471,21 +3502,19 @@ pub trait WalletOffline: WalletBackup {
                 // state they carry, which the validation scripts of the schema read
                 let mut stock_inputs = HashMap::new();
                 let mut stock_states = HashMap::new();
-                if let Ok(ass_map) =
-                    stock.contract_assignments_for(contract_id, prev_outputs.iter().copied())
-                {
-                    for (explicit_seal, opout_state_map) in ass_map {
-                        let outpoint = explicit_seal.to_outpoint();
-                        for (opout, state) in opout_state_map {
-                            let assignment = Assignment::from_opout_and_state(opout, &state);
-                            stock_inputs.insert(opout, (outpoint, assignment));
-                            let state = match state {
-                                AllocatedState::Void => RevealedState::Void,
-                                AllocatedState::Amount(value) => RevealedState::Fungible(value),
-                                AllocatedState::Data(data) => RevealedState::Structured(data),
-                            };
-                            stock_states.insert(opout, state);
-                        }
+                let ass_map =
+                    stock.contract_assignments_for(contract_id, prev_outputs.iter().copied())?;
+                for (explicit_seal, opout_state_map) in ass_map {
+                    let outpoint = explicit_seal.to_outpoint();
+                    for (opout, state) in opout_state_map {
+                        let assignment = Assignment::from_opout_and_state(opout, &state);
+                        stock_inputs.insert(opout, (outpoint, assignment));
+                        let state = match state {
+                            AllocatedState::Void => RevealedState::Void,
+                            AllocatedState::Amount(value) => RevealedState::Fungible(value),
+                            AllocatedState::Data(data) => RevealedState::Structured(data),
+                        };
+                        stock_states.insert(opout, state);
                     }
                 }
 
@@ -3497,9 +3526,13 @@ pub trait WalletOffline: WalletBackup {
                         BuilderSeal::Revealed(seal) => {
                             is_revealed_seal_ours(seal.txid, seal.vout.into_u32())
                         }
-                        BuilderSeal::Concealed(seal) => {
-                            stock.seal_of_secret(*seal).unwrap_or(None).is_some()
-                        }
+                        // a blinded receive of the wallet, on an outpoint checked as above
+                        BuilderSeal::Concealed(seal) => stock
+                            .seal_of_secret(*seal)
+                            .unwrap_or(None)
+                            .is_some_and(|seal| {
+                                is_revealed_seal_ours(seal.txid, seal.vout.into_u32())
+                            }),
                     })
                 };
                 let mut operation = bundle_info(
@@ -3555,7 +3588,37 @@ pub trait WalletOffline: WalletBackup {
 
                 Ok(operation)
             },
-        )
+        )?;
+
+        // safety check: ensure the fascia moves every contract allocated in stock to the spent
+        // outputs, as the allocations of a contract it has no bundle for would be lost. Done once
+        // the fascia is inspected, so that one the PSBT doesn't commit to is reported as such
+        let missing_in_fascia: Vec<_> = stock
+            .assignments_by_contract(prev_outputs.iter().copied())?
+            .into_iter()
+            .filter(|(contract_id, assignments)| {
+                !assignments.is_empty() && !fascia.bundles().contains_key(contract_id)
+            })
+            .map(|(contract_id, assignments)| {
+                let outpoints: BTreeSet<_> = assignments
+                    .keys()
+                    .map(|explicit_seal| explicit_seal.to_outpoint().to_string())
+                    .collect();
+                format!("{contract_id} on {outpoints:?}")
+            })
+            .collect();
+        if !missing_in_fascia.is_empty() {
+            return Err(Error::RgbInspection {
+                details: format!(
+                    "stock contains allocations of {} contract(s) the fascia has no bundle for, \
+                     which would be lost: {}",
+                    missing_in_fascia.len(),
+                    missing_in_fascia.join(", "),
+                ),
+            });
+        }
+
+        Ok(inspection)
     }
 
     fn get_transfer_end_data(&self, psbt: &Psbt) -> Result<TransferEndData, Error> {
@@ -4861,16 +4924,21 @@ pub trait RgbWalletOpsOffline: WalletOffline + WalletBackup {
     /// This works like [`crate::no_wallet::inspect_fascia`], which doesn't need a wallet, adding
     /// what only the wallet knows: the PSBT inputs are checked to all be the wallet's, the
     /// allocations the transitions spend are resolved from the wallet (an input that isn't
-    /// allocated in it, or that the bundle doesn't spend, is an error) and the outputs report
-    /// whether they are the wallet's. The transitions are also checked against the rules of the
-    /// schemas of their assets, which the wallet has the genesis of: both their structure, as
-    /// there when the schemas are given, and the validation scripts of the schemas, run on the
-    /// allocations the transitions spend (e.g. a transfer has to assign the amounts it spends),
-    /// so that an operation its recipients would refuse isn't signed: every operation reports
-    /// the schema it was checked against ([`RgbOperationInfo::checked_schema`]). The claims a
-    /// script pushes (the lock of a BFA mint) are not confirmed. As there, a fascia file larger
-    /// than `max_fascia_size` bytes is refused with [`Error::FileTooLarge`] before being decoded,
-    /// and a fascia with more than `max_bundles` bundles before inspecting them.
+    /// allocated in it, or that the bundle doesn't spend, is an error, as is an allocation of a
+    /// contract the fascia has no bundle for on an output the PSBT spends, which would be lost)
+    /// and the outputs report whether they are the wallet's (one on a spent outpoint of the
+    /// wallet, also by the PSBT, isn't, as its state would be lost). This uses the data of the
+    /// last sync of the wallet: an outpoint spent by another transaction after that (e.g. on an
+    /// offline signer that never syncs) is still reported as the wallet's. The transitions are also
+    /// checked against the rules of the schemas of their assets, which the wallet has the genesis
+    /// of: both their structure, as there when the schemas are given, and the validation scripts
+    /// of the schemas, run on the allocations the transitions spend (e.g. a transfer has to
+    /// assign the amounts it spends), so that an operation its recipients would refuse isn't
+    /// signed: every operation reports the schema it was checked against
+    /// ([`RgbOperationInfo::checked_schema`]). The claims a script pushes (the lock of a BFA mint)
+    /// are not confirmed. As there, a fascia file larger than `max_fascia_size` bytes is refused
+    /// with [`Error::FileTooLarge`] before being decoded, and a fascia with more than
+    /// `max_bundles` bundles before inspecting them.
     fn inspect_fascia(
         &self,
         psbt: String,

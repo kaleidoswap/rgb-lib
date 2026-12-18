@@ -786,12 +786,12 @@ impl OperationHandler for SendRgbHandler {
     ) -> Result<String, Error> {
         match wallet.send_end_impl(txn, combined_psbt) {
             Ok(res) => Ok(res.txid),
-            // the operation has already been executed locally and the transfer has since failed
-            // (as agreed through the hub transfer status) or progressed: there is nothing left to
-            // execute, and the operation must still be marked as processed so the sync can move
-            // past it. The transfer cannot have been failed by this cosigner before the operation
-            // got approved, as multisig begins are dry runs, saving nothing until the approved
-            // operation is executed
+            // the operation has already been executed locally, which saved the transfer, and it
+            // may have since failed (as agreed through the hub transfer status) or progressed:
+            // there is nothing left to execute, and the operation must still be marked as
+            // processed so the sync can move past it. The transfer cannot have been failed by
+            // this cosigner before the operation got approved, as multisig begins are dry runs,
+            // saving nothing until the approved operation is executed
             Err(Error::CannotEndTransfer { txid }) => Ok(txid),
             Err(e) => Err(e),
         }
@@ -1211,7 +1211,18 @@ impl MultisigWallet {
         self.get_hub_ops_dir().join(file_id)
     }
 
+    /// The path of the file with the given metadata, downloading it from the hub if not cached.
+    ///
+    /// The hub names a file by the hex-encoded SHA-256 digest of its content: any other file ID is
+    /// refused before being used as a file name, as it could point outside the directory of the
+    /// files (e.g. `../`), and a downloaded file is checked to match its ID (see
+    /// [`MultisigHubClient::get_file`]).
     fn get_or_download_file(&self, file_metadata: &FileMetadata) -> Result<PathBuf, Error> {
+        if !is_hex_sha256(&file_metadata.file_id) {
+            return Err(Error::MultisigUnexpectedData {
+                details: format!("invalid file ID {:?}", file_metadata.file_id),
+            });
+        }
         let filepath = self.get_cached_file_path(&file_metadata.file_id);
         if filepath.exists() {
             return Ok(filepath);
@@ -2072,15 +2083,14 @@ impl MultisigWallet {
         })
     }
 
-    fn extract_psbt_string(files: &[FileResponse]) -> Result<String, Error> {
+    fn extract_psbt(files: &[FileResponse]) -> Result<Psbt, Error> {
         let psbt_file = files
             .iter()
             .find(|f| matches!(f.r#type, FileType::OperationPsbt))
             .ok_or(Error::MultisigUnexpectedData {
                 details: s!("PSBT not found"),
             })?;
-        let psbt = Self::read_psbt_from_file(&psbt_file.filepath)?;
-        Ok(psbt.to_string())
+        Self::read_psbt_from_file(&psbt_file.filepath)
     }
 
     fn build_voting_status(
@@ -2099,26 +2109,28 @@ impl MultisigWallet {
 
     fn combine_psbts_from_files(files: &[FileResponse]) -> Result<Psbt, Error> {
         let mut combined_psbt: Option<Psbt> = None;
-        let mut combined = false;
         for file in files {
             if matches!(file.r#type, FileType::ResponsePsbt) {
                 let psbt = Self::read_psbt_from_file(&file.filepath)?;
                 if let Some(ref mut combined_psbt) = combined_psbt {
                     combined_psbt
-                        .combine(psbt.clone())
+                        .combine(psbt)
                         .map_err(|_| Error::CannotCombinePsbts)?;
-                    combined = true;
                 } else {
                     combined_psbt = Some(psbt);
                 }
             }
         }
-        if !combined {
+        let combined_psbt = combined_psbt.ok_or(Error::MultisigUnexpectedData {
+            details: s!("no response PSBT supplied"),
+        })?;
+        let operation_psbt = Self::extract_psbt(files)?;
+        if combined_psbt.unsigned_tx != operation_psbt.unsigned_tx {
             return Err(Error::MultisigUnexpectedData {
-                details: s!("insufficient PSBTs supplied"),
+                details: s!("response PSBT transaction does not match operation PSBT"),
             });
         }
-        Ok(combined_psbt.expect("should exist"))
+        Ok(combined_psbt)
     }
 
     fn handle_operation<H: OperationHandler>(
@@ -2129,7 +2141,7 @@ impl MultisigWallet {
         let details = H::extract_details(files)?;
         match (op.status.clone(), op.my_response) {
             (OperationStatus::Pending, None) => {
-                let psbt = Self::extract_psbt_string(files)?;
+                let psbt = Self::extract_psbt(files)?.to_string();
                 let status = Self::build_voting_status(op, None)?;
                 Ok(H::to_review(psbt, details, status))
             }
@@ -2525,6 +2537,12 @@ impl MultisigWallet {
     /// If `donation` is false, all recipients will need to ACK the transfer before the transaction
     /// is broadcast.
     ///
+    /// <div class="warning">Warning: donation transfers are less safe than standard transfers
+    /// because the Bitcoin transaction is broadcast without confirmation that the recipients have
+    /// successfully received and validated the consignment. This may result in irreversible asset
+    /// loss. Standard transfers (<tt>donation</tt> set to false) are recommended for
+    /// general-purpose payments.</div>
+    ///
     /// The `min_confirmations` number determines the minimum number of confirmations needed for
     /// the transaction anchoring the transfer for it to be considered final and move (while
     /// refreshing) to the [`TransferStatus::Settled`] status.
@@ -2707,6 +2725,111 @@ impl MultisigWallet {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[cfg(feature = "_online")]
+    #[test]
+    fn combine_psbts_from_files() {
+        use bitcoin::secp256k1::{Message, SecretKey};
+
+        let psbt = Psbt::from_unsigned_tx(bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![],
+        })
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let write_psbt = |name: &str, r#type: FileType, psbt: &Psbt| {
+            let filepath = dir.path().join(name);
+            fs::write(&filepath, psbt.serialize()).unwrap();
+            FileResponse { r#type, filepath }
+        };
+        let mut files = vec![write_psbt("operation", FileType::OperationPsbt, &psbt)];
+
+        // an unsigned operation PSBT does not count as a response
+        assert_eq!(
+            MultisigWallet::combine_psbts_from_files(&files),
+            Err(Error::MultisigUnexpectedData {
+                details: s!("no response PSBT supplied"),
+            })
+        );
+
+        // each cosigner contributes a distinct signature for the same unsigned transaction
+        let secp = Secp256k1::new();
+        let message = Message::from_digest([42; 32]);
+        let mut responses = vec![];
+        for key_bytes in [[1; 32], [2; 32]] {
+            let secret_key = SecretKey::from_slice(&key_bytes).unwrap();
+            let public_key = bitcoin::PublicKey::new(secret_key.public_key(&secp));
+            let signature =
+                bitcoin::ecdsa::Signature::sighash_all(secp.sign_ecdsa(&message, &secret_key));
+            let mut response = psbt.clone();
+            response.inputs[0]
+                .partial_sigs
+                .insert(public_key, signature);
+            responses.push(response);
+        }
+
+        // a threshold of one supplies just one response PSBT
+        files.push(write_psbt(
+            "response_1",
+            FileType::ResponsePsbt,
+            &responses[0],
+        ));
+        assert_eq!(
+            MultisigWallet::combine_psbts_from_files(&files).unwrap(),
+            responses[0]
+        );
+
+        // combining two responses must retain both cosigners' signatures
+        files.push(write_psbt(
+            "response_2",
+            FileType::ResponsePsbt,
+            &responses[1],
+        ));
+        let mut expected = responses[0].clone();
+        expected.inputs[0]
+            .partial_sigs
+            .extend(responses[1].inputs[0].partial_sigs.clone());
+        assert_eq!(expected.inputs[0].partial_sigs.len(), 2);
+        assert_eq!(
+            MultisigWallet::combine_psbts_from_files(&files).unwrap(),
+            expected
+        );
+
+        // responses for different transactions cannot be combined
+        let mut different_psbt = responses[1].clone();
+        different_psbt.unsigned_tx.lock_time = bitcoin::absolute::LockTime::from_height(1).unwrap();
+        files[2] = write_psbt(
+            "different_response",
+            FileType::ResponsePsbt,
+            &different_psbt,
+        );
+        assert_eq!(
+            MultisigWallet::combine_psbts_from_files(&files),
+            Err(Error::CannotCombinePsbts)
+        );
+
+        // even agreeing responses must match the operation transaction, with one or two responses
+        files[2] = write_psbt("response_2", FileType::ResponsePsbt, &responses[1]);
+        files[0] = write_psbt(
+            "different_operation",
+            FileType::OperationPsbt,
+            &different_psbt,
+        );
+        let mismatch = Error::MultisigUnexpectedData {
+            details: s!("response PSBT transaction does not match operation PSBT"),
+        };
+        assert_eq!(
+            MultisigWallet::combine_psbts_from_files(&files),
+            Err(mismatch.clone())
+        );
+        files.pop();
+        assert_eq!(
+            MultisigWallet::combine_psbts_from_files(&files),
+            Err(mismatch)
+        );
+    }
 
     #[cfg(feature = "_online")]
     #[test]

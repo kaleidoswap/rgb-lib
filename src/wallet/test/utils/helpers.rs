@@ -561,6 +561,47 @@ pub(crate) fn inspect_schema_rules(
         .collect()
 }
 
+/// Commit the given PSBT to `bundles`, as the wallet does when it builds an operation: the PSBT
+/// gets the MPC commitment of the bundles in its OP_RETURN output, and the new fascia gets the
+/// witness TX and the MPC proof. The other data of the fascia comes from `fascia`. Return the
+/// changed PSBT and the file of the new fascia, which is deleted when it is dropped.
+#[cfg(feature = "electrum")]
+pub(crate) fn commit_to_bundles(
+    psbt: &Psbt,
+    fascia: &Fascia,
+    entropy: u64,
+    bundles: BTreeMap<ContractId, TransitionBundle>,
+) -> (Psbt, tempfile::NamedTempFile) {
+    let mut source = MultiSource::with_static_entropy(entropy);
+    source.messages = MediumOrdMap::from_checked(
+        bundles
+            .iter()
+            .map(|(contract_id, bundle)| {
+                (
+                    ProtocolId::from(*contract_id),
+                    Message::from(bundle.bundle_id()),
+                )
+            })
+            .collect(),
+    );
+    let merkle_tree = MerkleTree::try_commit(&source).unwrap();
+    let mut psbt = psbt.clone();
+    let opret_output = psbt
+        .unsigned_tx
+        .output
+        .iter_mut()
+        .find(|o| o.script_pubkey.is_op_return())
+        .unwrap();
+    opret_output.script_pubkey = ScriptBuf::new_op_return(merkle_tree.commit_id().to_byte_array());
+    let mut seal_witness = fascia.seal_witness().clone();
+    seal_witness.tx = psbt.unsigned_tx.clone();
+    seal_witness.mpc_merkle_block = MerkleBlock::from(&merkle_tree);
+    let fascia = Fascia::new(seal_witness, Confined::from_checked(bundles));
+    let file = tempfile::NamedTempFile::with_prefix("inspect_fascia::").unwrap();
+    write_fascia(file.path(), &fascia).unwrap();
+    (psbt, file)
+}
+
 /// A recipient of the given `assignment` paying the blind receive described by `receive_data`,
 /// with optional encryption and the default transport endpoints.
 #[cfg(feature = "electrum")]
@@ -620,6 +661,26 @@ pub(crate) fn witness_recipient_map(
         asset_id.to_string(),
         vec![witness_recipient(receive_data, assignment, amount_sat)],
     )])
+}
+
+/// A revealed seal on the given outpoint, with a random blinding.
+#[cfg(feature = "electrum")]
+pub(crate) fn seal_on(outpoint: &Outpoint) -> GraphSeal {
+    GraphSeal::new_random(RgbTxid::from_str(&outpoint.txid).unwrap(), outpoint.vout)
+}
+
+/// Save the given seal in the wallet of `party`, as a blind receive does, so that the wallet knows
+/// the concealed seal is its own.
+#[cfg(feature = "electrum")]
+pub(crate) fn store_secret_seal(party: &SinglesigParty, seal: GraphSeal) {
+    let txn = party.wallet.database().begin_transaction().unwrap();
+    party
+        .wallet
+        .rgb_stock(&txn)
+        .unwrap()
+        .store_secret_seal(seal)
+        .unwrap();
+    txn.commit().unwrap();
 }
 
 /// The script of the given regtest address.
@@ -1274,6 +1335,136 @@ pub(crate) fn expires_at_proxy(expires_at: String) -> (mockito::ServerGuard, moc
     (server, mock)
 }
 
+// what a hostile sender proxy releases in place of the signed TX of an operation
+#[cfg(feature = "electrum")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum HostileRelease {
+    // a payload that is not base64
+    InvalidBase64,
+    // a payload that cannot be decrypted
+    InvalidCiphertext,
+    // a hash that is not one
+    InvalidHash,
+    // a payload that, once decrypted, is not a TX
+    InvalidTx,
+    // a valid TX other than the one the consignment is anchored to
+    OtherTx,
+    // the expected TX with its witnesses stripped, which doesn't change its txid, encrypted with a
+    // key of the proxy, returned as the sender's
+    StrippedWitnesses,
+    // the TX as the real proxy releases it
+    Untouched,
+}
+
+// proxy that forwards every call to the real one, except ack.post responses, where the signed TX
+// is released as `release` says, which can be changed between calls: both in place of the TX the
+// real proxy releases and when the real proxy answers with an error (e.g. to the recipient of a
+// donation, an operation it doesn't know). Payloads are encrypted for the given recipient with the
+// real sender's operation seed, to be set after sending, before the recipient ACKs
+#[cfg(feature = "electrum")]
+pub(crate) fn released_tx_proxy(
+    release: Arc<std::sync::Mutex<HostileRelease>>,
+    recipient_pubkey_hex: &str,
+    sender_seed: Arc<std::sync::OnceLock<[u8; 32]>>,
+) -> (mockito::ServerGuard, mockito::Mock, String) {
+    let recipient_pk =
+        verifying_key_from_bytes(&hex::decode(recipient_pubkey_hex).unwrap()).unwrap();
+    // payload, hash and sender pubkey releasing the given bytes, encrypted with the given key
+    let encrypt = move |bytes: &[u8], sk: &ed25519_dalek::SigningKey| {
+        let sym_key = derive_shared(sk, &recipient_pk).unwrap().sym_key;
+        let hash = sha256_digest(bytes);
+        (
+            general_purpose::STANDARD.encode(encrypt_blob(bytes, &sym_key, &hash).unwrap()),
+            hex::encode(hash),
+            hex::encode(sk.verifying_key().as_bytes()),
+        )
+    };
+    let mut server = mockito::Server::new();
+    let mock = server
+        .mock("POST", "/json-rpc")
+        .with_body_from_request(move |req| {
+            let body = req.body().unwrap().clone();
+            let is_ack_post = String::from_utf8_lossy(&body).contains("\"ack.post\"");
+            let res = forward_to_proxy(req, body);
+            let release = *release.lock().unwrap();
+            if !is_ack_post || matches!(release, HostileRelease::Untouched) {
+                return res;
+            }
+            let mut res: serde_json::Value = serde_json::from_slice(&res).unwrap();
+            let released = res
+                .get("result")
+                .and_then(|r| r.get("signed_tx"))
+                .is_some_and(|tx| !tx.is_null());
+            let failed = res.get("error").is_some_and(|e| !e.is_null());
+            if !released && !failed {
+                return serde_json::to_vec(&res).unwrap();
+            }
+            let sender_sk = ed25519_from_seed(
+                sender_seed
+                    .get()
+                    .expect("sender seed must be set before the ACK"),
+            );
+            let other_tx = bitcoin::consensus::serialize(
+                &bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest).txdata[0],
+            );
+            let (signed_tx, signed_tx_hash, sender_pk) = match release {
+                HostileRelease::InvalidBase64 => {
+                    let (_, hash, pk) = encrypt(&other_tx, &sender_sk);
+                    (s!("!"), hash, pk)
+                }
+                HostileRelease::InvalidCiphertext => {
+                    let (_, hash, pk) = encrypt(&other_tx, &sender_sk);
+                    (general_purpose::STANDARD.encode([0; 32]), hash, pk)
+                }
+                HostileRelease::InvalidHash => {
+                    let (blob, _, pk) = encrypt(&other_tx, &sender_sk);
+                    (blob, s!("invalid"), pk)
+                }
+                HostileRelease::InvalidTx => encrypt(b"not a transaction", &sender_sk),
+                HostileRelease::OtherTx => encrypt(&other_tx, &sender_sk),
+                HostileRelease::StrippedWitnesses => {
+                    // the real proxy released the TX, encrypted with the sender's operation key
+                    let result = &res["result"];
+                    let (_, _, sender_pk) = encrypt(&[], &sender_sk);
+                    assert_eq!(result["sender_pk"].as_str(), Some(sender_pk.as_str()));
+                    let sym_key = derive_shared(&sender_sk, &recipient_pk).unwrap().sym_key;
+                    let tx_bytes = decrypt_blob(
+                        &general_purpose::STANDARD
+                            .decode(result["signed_tx"].as_str().unwrap())
+                            .unwrap(),
+                        &sym_key,
+                        &decode_hash_hex(result["signed_tx_hash"].as_str().unwrap()).unwrap(),
+                    )
+                    .unwrap();
+                    let mut tx: bitcoin::Transaction =
+                        bitcoin::consensus::deserialize(&tx_bytes).unwrap();
+                    assert!(tx.input.iter().all(|i| !i.witness.is_empty()));
+                    tx.input.iter_mut().for_each(|i| i.witness.clear());
+                    encrypt(
+                        &bitcoin::consensus::serialize(&tx),
+                        &ed25519_from_seed(&[2; 32]),
+                    )
+                }
+                HostileRelease::Untouched => unreachable!("returned above"),
+            };
+            let mut result = match res.get("result") {
+                Some(result) if result.is_object() => result.clone(),
+                _ => serde_json::json!({ "result": true }),
+            };
+            result["sender_pk"] = sender_pk.into();
+            result["signed_tx"] = signed_tx.into();
+            result["signed_tx_hash"] = signed_tx_hash.into();
+            let res = res.as_object_mut().unwrap();
+            res.remove("error");
+            res.insert(s!("result"), result);
+            serde_json::to_vec(&res).unwrap()
+        })
+        .expect_at_least(1)
+        .create();
+    let endpoint = format!("rpc://{}/json-rpc", server.host_with_port());
+    (server, mock, endpoint)
+}
+
 // proxy that forwards every call to the real one, except calls to `fail_method` that are answered
 // with an error with the given code, after the real proxy has handled them if `forward_failed`
 // (e.g. a consignment stored, then reported as not) or without forwarding them otherwise; it also
@@ -1284,12 +1475,29 @@ pub(crate) fn proxy_failing(
     forward_failed: bool,
     code: i64,
 ) -> (mockito::ServerGuard, mockito::Mock, String) {
+    proxy_failing_while(
+        fail_method,
+        forward_failed,
+        code,
+        Arc::new(AtomicBool::new(true)),
+    )
+}
+
+// proxy like the one of `proxy_failing`, failing calls to `fail_method` only while `failing` is set
+#[cfg(feature = "electrum")]
+pub(crate) fn proxy_failing_while(
+    fail_method: &'static str,
+    forward_failed: bool,
+    code: i64,
+    failing: Arc<AtomicBool>,
+) -> (mockito::ServerGuard, mockito::Mock, String) {
     let mut server = mockito::Server::new();
     let mock = server
         .mock("POST", "/json-rpc")
         .with_body_from_request(move |req| {
             let body = req.body().unwrap().clone();
-            let fail = String::from_utf8_lossy(&body).contains(fail_method);
+            let fail = failing.load(Ordering::Relaxed)
+                && String::from_utf8_lossy(&body).contains(fail_method);
             let forwarded = if fail && !forward_failed {
                 vec![]
             } else {
