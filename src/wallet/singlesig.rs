@@ -699,6 +699,8 @@ impl Wallet {
     /// Issue a new RGB IFA asset with the provided `ticker`, `name`, `precision`, `amounts` and
     /// `inflation_amounts`, then return it.
     ///
+    /// The `ticker` is optional and, if provided, can contain any Unicode characters, up to 16.
+    ///
     /// At least 1 amount needs to be provided and the sum of all amounts cannot exceed the maximum
     /// `u64` value.
     ///
@@ -720,7 +722,7 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_asset_ifa(
         &self,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         amounts: Vec<u64>,
@@ -756,6 +758,8 @@ impl Wallet {
     /// asset from the bridge contract at the provided `contract_address` on the EVM chain with
     /// the provided EIP-155 `chain_id`, then return it.
     ///
+    /// The `ticker` is optional and, if provided, can contain any Unicode characters, up to 16.
+    ///
     /// The initial supply is zero: assets enter circulation via mint operations (see
     #[cfg_attr(feature = "_online", doc = "[`mint_begin`](Wallet::mint_begin)),")]
     #[cfg_attr(not(feature = "_online"), doc = "`mint_begin`),")]
@@ -788,7 +792,7 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_asset_bfa(
         &self,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         mint_rights: u8,
@@ -1054,6 +1058,18 @@ impl Wallet {
         self.keys.mnemonic.is_none()
     }
 
+    /// The path of the fascia file of an operation that has been begun, `None` if as a dry run,
+    /// which saves nothing.
+    fn begun_fascia_path(&self, begin_operation_data: &BeginOperationData) -> Option<String> {
+        begin_operation_data.batch_transfer_idx.map(|_| {
+            let txid = begin_operation_data.psbt.unsigned_tx.compute_txid();
+            self.get_transfer_dir(&txid.to_string())
+                .join(FASCIA_FILE)
+                .to_string_lossy()
+                .to_string()
+        })
+    }
+
     fn check_xprv(&self) -> Result<(), Error> {
         if self.watch_only() {
             error!(self.logger(), "Invalid operation for a watch only wallet");
@@ -1082,7 +1098,7 @@ impl Wallet {
         self.check_online(online)?;
         let txn = self.database().begin_transaction()?;
         let mut psbt =
-            self.create_utxos_begin_impl(&txn, up_to, num, size, fee_rate, skip_sync, true, &[])?;
+            self.create_utxos_begin_impl(&txn, up_to, num, size, fee_rate, skip_sync, false, &[])?;
         self.sign_psbt_impl(&mut psbt, None)?;
         let res = self.create_utxos_end_impl(&txn, &psbt)?;
         self.update_backup_info(&txn, false)?;
@@ -1108,10 +1124,10 @@ impl Wallet {
     /// UTXOs, the number is decremented by one until it is possible to complete the operation. If
     /// the number reaches zero, an error is returned.
     ///
-    /// If `dry_run` is true, the wallet does not reserve the selected vanilla TXOs. The returned
-    /// PSBT can still be signed and completed with
-    /// [`create_utxos_end`](Wallet::create_utxos_end) but concurrent vanilla operations may try
-    /// to spend the same inputs.
+    /// If `dry_run` is true nothing is saved: the selected vanilla TXOs are not reserved and the
+    /// returned PSBT cannot be completed with [`create_utxos_end`](Wallet::create_utxos_end),
+    /// which fails with [`Error::UnknownTransfer`]. It only tells that the operation can be
+    /// prepared, and how (e.g. with which inputs and fee).
     ///
     /// Signing of the returned PSBT needs to be carried out separately. The signed PSBT then needs
     /// to be fed to the [`create_utxos_end`](Wallet::create_utxos_end) function.
@@ -1225,7 +1241,7 @@ impl Wallet {
         self.check_xprv()?;
         self.check_online(online)?;
         let txn = self.database().begin_transaction()?;
-        let mut psbt = self.drain_to_begin_impl(&txn, address, fee_rate, true)?;
+        let mut psbt = self.drain_to_begin_impl(&txn, address, fee_rate, false)?;
         self.sign_psbt_impl(&mut psbt, None)?;
         let tx = self.drain_to_end_impl(&txn, &psbt)?;
         self.update_backup_info(&txn, false)?;
@@ -1242,9 +1258,10 @@ impl Wallet {
     /// operation, only do this if you know what you're doing! After draining the wallet will not
     /// be usable anymore.</div>
     ///
-    /// If `dry_run` is true, the wallet does not reserve the selected vanilla TXOs. The returned
-    /// PSBT can still be signed and completed with [`drain_to_end`](Wallet::drain_to_end) but
-    /// concurrent vanilla operations may try to spend the same inputs.
+    /// If `dry_run` is true nothing is saved: the selected vanilla TXOs are not reserved and the
+    /// returned PSBT cannot be completed with [`drain_to_end`](Wallet::drain_to_end), which fails
+    /// with [`Error::UnknownTransfer`]. It only tells that the operation can be prepared, and how
+    /// (e.g. with which inputs and fee).
     ///
     /// Signing of the returned PSBT needs to be carried out separately. The signed PSBT then needs
     /// to be fed to the [`drain_to_end`](Wallet::drain_to_end) function.
@@ -1321,7 +1338,7 @@ impl Wallet {
             min_confirmations,
             Some(expiration_timestamp as i64),
             sender_transport_endpoint,
-            true,
+            false,
             lock_time,
             &[],
             &[],
@@ -1387,11 +1404,12 @@ impl Wallet {
     /// and the signed transaction is released. It is required when at least one recipient has
     /// transport endpoints and can be `None` when every recipient uses the out-of-band exchange.
     ///
-    /// If `dry_run` is true, the wallet does not persist the transfer in
-    /// [`TransferStatus::Initiated`]. The returned [`SendBeginResult::batch_transfer_idx`] is None
-    /// in that case. The PSBT and on-disk transfer data under the wallet directory are still
-    /// produced. [`send_end`](Wallet::send_end) can still complete the operation and will persist
-    /// the transfer.
+    /// If `dry_run` is true nothing is saved, neither to the wallet DB nor to the wallet
+    /// directory: the operation is not persisted as [`TransferStatus::Initiated`] (the returned
+    /// [`SendBeginResult::batch_transfer_idx`] is None, and so is the fascia path of the details),
+    /// no TXO is reserved and the returned PSBT cannot be completed with
+    /// [`send_end`](Wallet::send_end), which fails with [`Error::UnknownTransfer`]. It only tells
+    /// that the operation can be prepared, and how (e.g. with which inputs and fee).
     ///
     /// This API requires to be online since it checks the validity and reachability of the
     /// transport endpoints.
@@ -1499,11 +1517,7 @@ impl Wallet {
             psbt: begin_op_data.psbt.to_string(),
             batch_transfer_idx: begin_op_data.batch_transfer_idx,
             details: SendDetails {
-                fascia_path: begin_op_data
-                    .transfer_dir
-                    .join(FASCIA_FILE)
-                    .to_string_lossy()
-                    .to_string(),
+                fascia_path: self.begun_fascia_path(&begin_op_data),
                 min_confirmations,
                 entropy: begin_op_data.info_batch_transfer.entropy,
                 is_donation: donation,
@@ -1650,7 +1664,7 @@ impl Wallet {
             &[(address, amount)],
             fee_rate,
             skip_sync,
-            true,
+            false,
             lock_time,
             &[],
         )?;
@@ -1666,9 +1680,10 @@ impl Wallet {
     /// Prepare the PSBT to send the specified `amount` of bitcoins (in sats) using the vanilla
     /// wallet to the specified Bitcoin `address` with the specified `fee_rate` (in sat/vB).
     ///
-    /// If `dry_run` is true, the wallet does not reserve the selected vanilla TXOs. The returned
-    /// PSBT can still be signed and completed with [`send_btc_end`](Wallet::send_btc_end) but
-    /// concurrent vanilla operations may try to spend the same inputs.
+    /// If `dry_run` is true nothing is saved: the selected vanilla TXOs are not reserved and the
+    /// returned PSBT cannot be completed with [`send_btc_end`](Wallet::send_btc_end), which fails
+    /// with [`Error::UnknownTransfer`]. It only tells that the operation can be prepared, and how
+    /// (e.g. with which inputs and fee).
     ///
     /// Signing of the returned PSBT needs to be carried out separately. The signed PSBT then needs
     /// to be fed to the [`send_btc_end`](Wallet::send_btc_end) function.
@@ -1793,7 +1808,7 @@ impl Wallet {
             inflation_amounts,
             fee_rate,
             min_confirmations,
-            true,
+            false,
         )?;
         self.sign_psbt_impl(&mut begin_op_data.psbt, None)?;
         let res = self.inflate_end_impl(&txn, &begin_op_data.psbt)?;
@@ -1815,11 +1830,12 @@ impl Wallet {
     /// the transaction anchoring the transfer for it to be considered final and move (while
     /// refreshing) to the [`TransferStatus::Settled`] status.
     ///
-    /// If `dry_run` is true, the wallet does not persist the transfer in
-    /// [`TransferStatus::Initiated`]. The returned [`InflateBeginResult::batch_transfer_idx`] is
-    /// None in that case. The PSBT and on-disk transfer data under the wallet directory are still
-    /// produced. [`inflate_end`](Wallet::inflate_end) can still complete the operation and will
-    /// persist the transfer.
+    /// If `dry_run` is true nothing is saved, neither to the wallet DB nor to the wallet
+    /// directory: the operation is not persisted as [`TransferStatus::Initiated`] (the returned
+    /// [`InflateBeginResult::batch_transfer_idx`] is None, and so is the fascia path of the
+    /// details), no TXO is reserved and the returned PSBT cannot be completed with
+    /// [`inflate_end`](Wallet::inflate_end), which fails with [`Error::UnknownTransfer`]. It only
+    /// tells that the operation can be prepared, and how (e.g. with which inputs and fee).
     ///
     /// Signing of the returned PSBT needs to be carried out separately. The signed PSBT then needs
     /// to be fed to the [`inflate_end`](Wallet::inflate_end) function for broadcasting.
@@ -1862,11 +1878,7 @@ impl Wallet {
             psbt: begin_operation_data.psbt.to_string(),
             batch_transfer_idx: begin_operation_data.batch_transfer_idx,
             details: InflateDetails {
-                fascia_path: begin_operation_data
-                    .transfer_dir
-                    .join(FASCIA_FILE)
-                    .to_string_lossy()
-                    .to_string(),
+                fascia_path: self.begun_fascia_path(&begin_operation_data),
                 min_confirmations,
                 entropy: begin_operation_data.info_batch_transfer.entropy,
             },
@@ -1925,7 +1937,7 @@ impl Wallet {
             burn_reason,
             fee_rate,
             min_confirmations,
-            true,
+            false,
         )?;
         self.sign_psbt_impl(&mut begin_op_data.psbt, None)?;
         let res = self.burn_end_impl(&txn, &begin_op_data.psbt)?;
@@ -1944,11 +1956,12 @@ impl Wallet {
     /// The optional `burn_reason` is a hex-encoded 32-byte value committed in the burn transition
     /// (e.g. a hash binding the burn to an external destination).
     ///
-    /// If `dry_run` is true, the wallet does not persist the transfer in
-    /// [`TransferStatus::Initiated`]. The returned [`BurnBeginResult::batch_transfer_idx`] is None
-    /// in that case. The PSBT and on-disk transfer data under the wallet directory are still
-    /// produced. [`burn_end`](Wallet::burn_end) can still complete the operation and will persist
-    /// the transfer.
+    /// If `dry_run` is true nothing is saved, neither to the wallet DB nor to the wallet
+    /// directory: the operation is not persisted as [`TransferStatus::Initiated`] (the returned
+    /// [`BurnBeginResult::batch_transfer_idx`] is None, and so is the fascia path of the details),
+    /// no TXO is reserved and the returned PSBT cannot be completed with
+    /// [`burn_end`](Wallet::burn_end), which fails with [`Error::UnknownTransfer`]. It only tells
+    /// that the operation can be prepared, and how (e.g. with which inputs and fee).
     ///
     /// Signing of the returned PSBT needs to be carried out separately. The signed PSBT then needs
     /// to be fed to the [`burn_end`](Wallet::burn_end) function for broadcasting.
@@ -1987,11 +2000,7 @@ impl Wallet {
             psbt: begin_operation_data.psbt.to_string(),
             batch_transfer_idx: begin_operation_data.batch_transfer_idx,
             details: BurnDetails {
-                fascia_path: begin_operation_data
-                    .transfer_dir
-                    .join(FASCIA_FILE)
-                    .to_string_lossy()
-                    .to_string(),
+                fascia_path: self.begun_fascia_path(&begin_operation_data),
                 min_confirmations,
                 entropy: begin_operation_data.info_batch_transfer.entropy,
                 burn_reason: begin_operation_data
@@ -3657,7 +3666,7 @@ impl Wallet {
             fee_rate,
             min_confirmations,
             skip_contract_checks,
-            true,
+            false,
         )?;
         self.sign_psbt_impl(&mut begin_op_data.psbt, None)?;
         let res = self.link_end_impl(&txn, &begin_op_data.psbt)?;
@@ -3678,11 +3687,12 @@ impl Wallet {
     /// linked from the linking one (`linkedFromContract`). Set `skip_contract_checks` to skip
     /// these checks and link to a contract the wallet cannot check, e.g. one it doesn't know.
     ///
-    /// If `dry_run` is true, the wallet does not persist the operation as
-    /// [`TransferStatus::Initiated`]. The returned [`LinkBeginResult::batch_transfer_idx`] is None
-    /// in that case. The PSBT and on-disk operation data under the wallet directory are still
-    /// produced. [`link_end`](Wallet::link_end) can still complete the operation and will persist
-    /// it.
+    /// If `dry_run` is true nothing is saved, neither to the wallet DB nor to the wallet
+    /// directory: the operation is not persisted as [`TransferStatus::Initiated`] (the returned
+    /// [`LinkBeginResult::batch_transfer_idx`] is None, and so is the fascia path of the details),
+    /// no TXO is reserved and the returned PSBT cannot be completed with
+    /// [`link_end`](Wallet::link_end), which fails with [`Error::UnknownTransfer`]. It only tells
+    /// that the operation can be prepared, and how (e.g. with which inputs and fee).
     ///
     /// Signing of the returned PSBT needs to be carried out separately. The signed PSBT then needs
     /// to be fed to the [`link_end`](Wallet::link_end) function for broadcasting.
@@ -3724,11 +3734,7 @@ impl Wallet {
             psbt: begin_operation_data.psbt.to_string(),
             batch_transfer_idx: begin_operation_data.batch_transfer_idx,
             details: LinkDetails {
-                fascia_path: begin_operation_data
-                    .transfer_dir
-                    .join(FASCIA_FILE)
-                    .to_string_lossy()
-                    .to_string(),
+                fascia_path: self.begun_fascia_path(&begin_operation_data),
                 min_confirmations,
                 entropy: begin_operation_data.info_batch_transfer.entropy,
             },
@@ -3843,11 +3849,9 @@ impl Wallet {
                 .batch_transfer_idx
                 .expect("a mint is always saved, having no dry run"),
             details: MintDetails {
-                fascia_path: begin_op_data
-                    .transfer_dir
-                    .join(FASCIA_FILE)
-                    .to_string_lossy()
-                    .to_string(),
+                fascia_path: self
+                    .begun_fascia_path(&begin_op_data)
+                    .expect("a mint is always saved, having no dry run"),
                 min_confirmations,
                 entropy: begin_op_data.info_batch_transfer.entropy,
                 opid: begin_op_data.opid.expect("always set for mint"),

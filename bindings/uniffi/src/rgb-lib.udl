@@ -313,7 +313,7 @@ dictionary AssetCFA {
 
 dictionary AssetIFA {
   string asset_id;
-  string ticker;
+  string? ticker;
   string name;
   string? details;
   u8 precision;
@@ -329,7 +329,7 @@ dictionary AssetIFA {
 
 dictionary AssetBFA {
   string asset_id;
-  string ticker;
+  string? ticker;
   string name;
   string? details;
   u8 precision;
@@ -896,7 +896,7 @@ dictionary MultisigVotingStatus {
 
 [Remote]
 dictionary BurnDetails {
-  string fascia_path;
+  string? fascia_path;
   u8 min_confirmations;
   u64 entropy;
   string? burn_reason;
@@ -911,7 +911,7 @@ dictionary BurnBeginResult {
 
 [Remote]
 dictionary InflateDetails {
-  string fascia_path;
+  string? fascia_path;
   u8 min_confirmations;
   u64 entropy;
 };
@@ -925,7 +925,7 @@ dictionary InflateBeginResult {
 
 [Remote]
 dictionary LinkDetails {
-  string fascia_path;
+  string? fascia_path;
   u8 min_confirmations;
   u64 entropy;
 };
@@ -964,7 +964,7 @@ dictionary ReceivedMint {
 
 [Remote]
 dictionary SendDetails {
-  string fascia_path;
+  string? fascia_path;
   u8 min_confirmations;
   u64 entropy;
   boolean is_donation;
@@ -1609,13 +1609,13 @@ interface Wallet {
 
   [Throws=RgbLibError]
   AssetIFA issue_asset_ifa(
-    string ticker, string name, u8 precision, sequence<u64> amounts,
+    string? ticker, string name, u8 precision, sequence<u64> amounts,
     sequence<u64> inflation_amounts, string? reject_list_url, boolean link_right,
     string? linked_from_contract, boolean skip_contract_checks);
 
   [Throws=RgbLibError]
   AssetBFA issue_asset_bfa(
-    string ticker, string name, u8 precision, u8 mint_rights, u64 chain_id,
+    string? ticker, string name, u8 precision, u8 mint_rights, u64 chain_id,
     string contract_address, string? reject_list_address, boolean link_right,
     string? linked_from_contract, boolean skip_contract_checks);
 
@@ -1857,7 +1857,7 @@ interface MultisigWallet {
 
   [Throws=RgbLibError]
   AssetIFA issue_asset_ifa(
-    Online online, string ticker, string name, u8 precision, sequence<u64> amounts,
+    Online online, string? ticker, string name, u8 precision, sequence<u64> amounts,
     sequence<u64> inflation_amounts, string? reject_list_url);
 
   [Throws=RgbLibError]

@@ -6,7 +6,7 @@ authors = [
     "Nicola Busanello <nicola.busanello@gmail.com>",
 ]
 edition = "2024"
-rust-version = "1.94.0"
+rust-version = "1.98.0"
 
 [lib]
 crate-type = ["lib", "staticlib", "cdylib"]
@@ -20,7 +20,7 @@ path = "uniffi-bindgen.rs"
 default = ["uniffi/cli"]
 
 [dependencies]
-rgb-lib = { version = "0.3.0-beta.8", path = "../../", features = [
+rgb-lib = { version = "0.3.0-beta.9", path = "../../", features = [
     "bitcoind",
     "electrum",
     "esplora",
