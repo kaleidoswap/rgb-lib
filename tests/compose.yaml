@@ -136,6 +136,21 @@ services:
     volumes:
       - hub:/srv/data
       - ./hub/config.toml:/srv/data/config.toml:ro
+  # database server for the wallets stored in PostgreSQL
+  postgres:
+    image: postgres:16-alpine
+    profiles: ['tests']
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - 5433:5432
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
   vss-postgres:
     image: postgres:16-alpine
     profiles: ['vss']

@@ -1,5 +1,7 @@
 mod bdk;
 pub(crate) mod entities;
+#[cfg(feature = "postgres")]
+pub(crate) mod postgres;
 pub(crate) mod rgb;
 
 use super::*;
@@ -403,6 +405,13 @@ impl RgbLibDatabase {
         #[cfg(not(feature = "vss"))]
         let _ = wallet_dir;
         Ok(db)
+    }
+
+    /// Fail if the wallet data is in PostgreSQL, where `operation` isn't available. Without the
+    /// `postgres` feature the data is always in SQLite.
+    #[cfg(not(feature = "postgres"))]
+    pub(crate) fn ensure_not_postgres(&self, _operation: &str) -> Result<(), Error> {
+        Ok(())
     }
 
     #[cfg(feature = "vss")]
