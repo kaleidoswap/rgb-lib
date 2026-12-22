@@ -11,10 +11,13 @@
 
 use std::fmt;
 
-use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, IdenStatic, ModelTrait, Statement, sea_query::ArrayType,
+};
 use url::Url;
 
 use super::*;
+use crate::database::entities::bdk_wallet;
 use crate::wallet::WalletManifest;
 
 /// Version of the [`IDENTITY_TABLE`] layout.
@@ -225,6 +228,125 @@ pub(crate) fn write_identity(
     Ok(res.rows_affected() == 1)
 }
 
+/// Fail if a statement of `txn` failed.
+///
+/// PostgreSQL aborts the whole transaction then, but committing it still reports success while
+/// rolling everything back. SQLite only undoes the failed statement.
+pub(crate) fn ensure_not_aborted(txn: &DatabaseTransaction) -> Result<(), Error> {
+    if txn.get_database_backend() == DatabaseBackend::Postgres {
+        // any statement fails in an aborted transaction
+        block_on(txn.execute_unprepared("SELECT 1"))?;
+    }
+    Ok(())
+}
+
+/// Replace the NUL characters of a text to be stored with U+FFFD, as PostgreSQL can't store them.
+///
+/// The details of an asset or token are the only texts chosen by an issuer that can have some, and
+/// are saved for display: without this, such an asset could be received on SQLite only. The
+/// contract keeps the original ones.
+pub(crate) fn replace_nul(txn: &DatabaseTransaction, text: &mut ActiveValue<Option<String>>) {
+    if txn.get_database_backend() == DatabaseBackend::Postgres
+        && let ActiveValue::Set(Some(text)) = text
+        && text.contains('\0')
+    {
+        *text = text.replace('\0', "\u{FFFD}");
+    }
+}
+
+/// The columns of the entity `E`: the table, the column and the type of its values.
+fn columns_of<E: EntityTrait>() -> Vec<(String, String, ArrayType)> {
+    E::Column::iter()
+        .map(|column| {
+            (
+                E::default().table_name().to_string(),
+                column.as_str().to_string(),
+                E::Model::get_value_type(column),
+            )
+        })
+        .collect()
+}
+
+/// The columns of all the entities.
+pub(crate) fn columns() -> Vec<(String, String, ArrayType)> {
+    [
+        columns_of::<Asset>(),
+        columns_of::<AssetTransfer>(),
+        columns_of::<BackupInfo>(),
+        columns_of::<BatchTransfer>(),
+        columns_of::<BdkAnchor>(),
+        columns_of::<BdkBlock>(),
+        columns_of::<BdkDescriptorLastRevealed>(),
+        columns_of::<BdkTx>(),
+        columns_of::<BdkTxout>(),
+        columns_of::<bdk_wallet::Entity>(),
+        columns_of::<BdkWalletLockedOutpoint>(),
+        columns_of::<Coloring>(),
+        columns_of::<Invoice>(),
+        columns_of::<Media>(),
+        columns_of::<PendingWitnessScript>(),
+        columns_of::<ReservedTxo>(),
+        columns_of::<RgbAluvmLib>(),
+        columns_of::<RgbAssignment>(),
+        columns_of::<RgbBundle>(),
+        columns_of::<RgbBundleContract>(),
+        columns_of::<RgbBundleWitness>(),
+        columns_of::<RgbGenesis>(),
+        columns_of::<RgbGlobalState>(),
+        columns_of::<RgbInvalidOp>(),
+        columns_of::<RgbOpBundle>(),
+        columns_of::<RgbOpInput>(),
+        columns_of::<RgbOutpointOpout>(),
+        columns_of::<RgbSchema>(),
+        columns_of::<RgbSchemaTypeLib>(),
+        columns_of::<RgbSecretSeal>(),
+        columns_of::<RgbSecretSealOpout>(),
+        columns_of::<RgbTypeLib>(),
+        columns_of::<RgbWitness>(),
+        columns_of::<RgbWitnessOrd>(),
+        columns_of::<Token>(),
+        columns_of::<TokenMedia>(),
+        columns_of::<Transfer>(),
+        columns_of::<TransferTransportEndpoint>(),
+        columns_of::<TransportEndpoint>(),
+        columns_of::<Txo>(),
+        columns_of::<WalletTransaction>(),
+    ]
+    .concat()
+}
+
+/// Bring the schema up to date.
+///
+/// On top of running the migrations, which are shared with SQLite, this has the database reject
+/// the values out of range for the unsigned integer columns, as their types there are signed.
+pub(crate) fn migrate(connection: &DatabaseConnection) -> Result<(), Error> {
+    block_on(Migrator::up(connection, None))?;
+    let existing: HashSet<String> = block_on(connection.query_all_raw(stmt(
+        "SELECT conname::text AS name FROM pg_constraint \
+         WHERE contype = 'c' AND connamespace = current_schema()::regnamespace",
+        vec![],
+    )))?
+    .iter()
+    .map(|row| row.try_get("", "name"))
+    .collect::<Result<_, _>>()?;
+    for (table, column, value_type) in columns() {
+        let max = match value_type {
+            ArrayType::TinyUnsigned => u8::MAX.into(),
+            ArrayType::SmallUnsigned => u16::MAX.into(),
+            ArrayType::Unsigned => u32::MAX,
+            _ => continue,
+        };
+        let name = format!("range-{table}-{column}");
+        if !existing.contains(&name) {
+            block_on(connection.execute_unprepared(&format!(
+                "ALTER TABLE \"{table}\" ADD CONSTRAINT \"{name}\" \
+                 CHECK (\"{column}\" BETWEEN 0 AND {max})"
+            )))?;
+        }
+    }
+    Ok(())
+}
+
 /// Initialize the database for the wallet `identity`: create the schema, then record the identity.
 ///
 /// A database that already holds a wallet is left untouched. An initialization interrupted before
@@ -236,7 +358,7 @@ pub(crate) fn create_store(config: &PostgresConfig, identity: &StoreIdentity) ->
             identity.check_stored(&stored)?;
             return Err(Error::DatabaseAlreadyInitialized);
         }
-        block_on(Migrator::up(&connection, None))?;
+        migrate(&connection)?;
         if !write_identity(&connection, identity)? {
             let stored = read_identity(&connection)?.expect("identity just found in the DB");
             identity.check_stored(&stored)?;
@@ -262,7 +384,7 @@ pub(crate) fn open_store(
             return Err(Error::DatabaseNotInitialized);
         };
         identity.check_stored(&stored)?;
-        block_on(Migrator::up(&connection, None))?;
+        migrate(&connection)?;
         Ok(())
     })();
     if let Err(e) = res {

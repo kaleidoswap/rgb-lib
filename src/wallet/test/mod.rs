@@ -736,7 +736,7 @@ mod utils;
 pub(crate) use utils::anvil::*;
 #[cfg(feature = "_online")]
 pub(crate) use utils::chain::*;
-pub(crate) use utils::{api::*, helpers::*};
+pub(crate) use utils::{api::*, backend::*, helpers::*};
 
 // API tests
 #[cfg(feature = "electrum")]

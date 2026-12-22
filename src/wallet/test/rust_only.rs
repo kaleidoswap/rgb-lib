@@ -7080,7 +7080,7 @@ fn import_asset_contract_refuses_a_second_instance() {
     // the directory lock keeps a second instance from importing concurrently on the same
     // wallet, so the imports of the only instance there can be run one after the other
     assert!(matches!(
-        Wallet::new(wallet_data.clone(), keys.clone()),
+        open_wallet(wallet_data.clone(), keys.clone()),
         Err(Error::WalletAlreadyOpen { .. })
     ));
     let first = recipient
@@ -7094,7 +7094,7 @@ fn import_asset_contract_refuses_a_second_instance() {
     assert_eq!(second.asset_id, asset.asset_id);
     assert!(!first.already_imported);
     assert!(second.already_imported);
-    let wallet = Wallet::new(wallet_data, keys).unwrap();
+    let wallet = open_wallet(wallet_data, keys).unwrap();
     assert_eq!(
         wallet.get_asset_balance(asset.asset_id).unwrap(),
         Balance::default()

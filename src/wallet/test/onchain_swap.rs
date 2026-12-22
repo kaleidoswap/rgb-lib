@@ -102,7 +102,7 @@ fn swap_history_checks_finalized_mint_lock() {
 
     let dir = tempfile::tempdir().unwrap();
     let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
-    let mut wallet = Wallet::new(
+    let mut wallet = open_wallet(
         get_test_wallet_data(dir.path().to_str().unwrap()),
         SinglesigKeys::from_keys(&keys, None),
     )
@@ -3122,7 +3122,7 @@ fn reopen_wallet(wallet: Wallet) -> (Wallet, Online) {
     let wallet_data = wallet.get_wallet_data();
     let keys = wallet.get_keys();
     drop(wallet);
-    let mut wallet = Wallet::new(wallet_data, keys).unwrap();
+    let mut wallet = open_wallet(wallet_data, keys).unwrap();
     let online = wallet.go_online(test_go_online_options(None)).unwrap();
     (wallet, online)
 }

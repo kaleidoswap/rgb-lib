@@ -1,18 +1,20 @@
 mod bdk;
+pub(crate) mod columns;
 pub(crate) mod entities;
 #[cfg(feature = "postgres")]
 pub(crate) mod postgres;
 pub(crate) mod rgb;
+#[cfg(test)]
+pub(crate) mod test;
 
 use super::*;
 #[cfg(feature = "vss")]
 use sea_orm::ConnectionTrait;
 
-#[cfg(feature = "_online")]
-use crate::database::entities::reserved_txo;
 use crate::database::entities::{
-    asset, asset_transfer, batch_transfer, coloring, media, pending_witness_script, prelude::*,
-    transfer, transfer_transport_endpoint, transport_endpoint, txo, wallet_transaction,
+    asset, asset_transfer, batch_transfer, coloring, invoice, media, pending_witness_script,
+    prelude::*, reserved_txo, token, token_media, transfer, transfer_transport_endpoint,
+    transport_endpoint, txo, wallet_transaction,
 };
 
 /// Max number of values bound in a single `IN (...)` clause, well below SQLite's variable limit.
@@ -508,6 +510,12 @@ impl DbTxn {
 
     pub(crate) fn commit(mut self) -> Result<(), Error> {
         let txn = self.txn.take().expect("txn already consumed");
+        #[cfg(feature = "postgres")]
+        if let Err(e) = postgres::ensure_not_aborted(&txn) {
+            // in our runtime, as on drop
+            let _ = block_on(txn.rollback());
+            return Err(e);
+        }
         block_on(txn.commit())?;
         let callbacks = std::mem::take(
             &mut *self
@@ -521,7 +529,12 @@ impl DbTxn {
         Ok(())
     }
 
-    pub(crate) fn set_asset(&self, asset: DbAssetActMod) -> Result<i32, Error> {
+    pub(crate) fn set_asset(
+        &self,
+        #[cfg_attr(not(feature = "postgres"), allow(unused_mut))] mut asset: DbAssetActMod,
+    ) -> Result<i32, Error> {
+        #[cfg(feature = "postgres")]
+        postgres::replace_nul(self.inner(), &mut asset.details);
         let res = block_on(Asset::insert(asset).exec(self.inner()))?;
         Ok(res.last_insert_id)
     }
@@ -593,7 +606,12 @@ impl DbTxn {
         Ok(())
     }
 
-    pub(crate) fn set_token(&self, token: DbTokenActMod) -> Result<i32, Error> {
+    pub(crate) fn set_token(
+        &self,
+        #[cfg_attr(not(feature = "postgres"), allow(unused_mut))] mut token: DbTokenActMod,
+    ) -> Result<i32, Error> {
+        #[cfg(feature = "postgres")]
+        postgres::replace_nul(self.inner(), &mut token.details);
         let res = block_on(Token::insert(token).exec(self.inner()))?;
         Ok(res.last_insert_id)
     }
@@ -859,6 +877,7 @@ impl DbTxn {
         Ok(block_on(
             BatchTransfer::find()
                 .filter(batch_transfer::Column::Txid.eq(txid))
+                .order_by_asc(batch_transfer::Column::Idx)
                 .all(self.inner()),
         )?)
     }
@@ -872,6 +891,7 @@ impl DbTxn {
             Transfer::find()
                 .join(JoinType::InnerJoin, transfer::Relation::AssetTransfer.def())
                 .filter(asset_transfer::Column::BatchTransferIdx.eq(batch_transfer_idx))
+                .order_by_asc(transfer::Column::Idx)
                 .all(self.inner()),
         )?)
     }
@@ -903,6 +923,7 @@ impl DbTxn {
                         ),
                 )
                 .select_also(BatchTransfer)
+                .order_by_asc(transfer::Column::Idx)
                 .all(self.inner()),
         )?
         .into_iter()
@@ -927,6 +948,7 @@ impl DbTxn {
                 .filter(transfer::Column::RecipientId.eq(recipient_id))
                 .filter(batch_transfer::Column::Incoming.eq(true))
                 .select_also(BatchTransfer)
+                .order_by_asc(transfer::Column::Idx)
                 .all(self.inner()),
         )?
         .into_iter()
@@ -954,6 +976,7 @@ impl DbTxn {
         Ok(block_on(
             Coloring::find()
                 .filter(coloring::Column::TxoIdx.is_in(txo_idxs))
+                .order_by_asc(coloring::Column::Idx)
                 .all(self.inner()),
         )?)
     }
@@ -967,6 +990,7 @@ impl DbTxn {
             Coloring::find()
                 .filter(coloring::Column::TxoIdx.is_in(txo_idxs))
                 .filter(coloring::Column::Type.eq(ColoringType::Receive))
+                .order_by_asc(coloring::Column::Idx)
                 .all(self.inner()),
         )?)
     }
@@ -1100,6 +1124,7 @@ impl DbTxn {
                 .filter(batch_transfer::Column::Incoming.eq(true))
                 .filter(batch_transfer::Column::Status.eq(TransferStatus::WaitingCounterparty))
                 .filter(transfer::Column::Idx.ne(exclude_transfer_idx))
+                .order_by_asc(transfer::Column::Idx)
                 .all(self.inner()),
         )?;
         // the recipient type is stored as JSON, so the UTXO is matched here
@@ -1120,6 +1145,7 @@ impl DbTxn {
                     coloring::Column::AssetTransferIdx
                         .is_in(on_utxo.iter().map(|(t, _)| t.asset_transfer_idx)),
                 )
+                .order_by_asc(coloring::Column::Idx)
                 .all(self.inner()),
         )?
         .into_iter()
@@ -1147,6 +1173,7 @@ impl DbTxn {
         Ok(block_on(
             WalletTransaction::find()
                 .filter(wallet_transaction::Column::Idx.is_in(idxs.to_vec()))
+                .order_by_asc(wallet_transaction::Column::Idx)
                 .all(self.inner()),
         )?)
     }
@@ -1159,6 +1186,8 @@ impl DbTxn {
             WalletTransaction::find()
                 .filter(wallet_transaction::Column::Txid.eq(txid))
                 .find_with_related(ReservedTxo)
+                .order_by_asc(wallet_transaction::Column::Idx)
+                .order_by_asc(reserved_txo::Column::Idx)
                 .all(self.inner()),
         )?
         .into_iter()
@@ -1166,34 +1195,62 @@ impl DbTxn {
     }
 
     pub(crate) fn iter_assets(&self) -> Result<Vec<DbAsset>, Error> {
-        Ok(block_on(Asset::find().all(self.inner()))?)
+        Ok(block_on(
+            Asset::find()
+                .order_by_asc(asset::Column::Idx)
+                .all(self.inner()),
+        )?)
     }
 
     pub(crate) fn iter_asset_transfers(&self) -> Result<Vec<DbAssetTransfer>, Error> {
-        Ok(block_on(AssetTransfer::find().all(self.inner()))?)
+        Ok(block_on(
+            AssetTransfer::find()
+                .order_by_asc(asset_transfer::Column::Idx)
+                .all(self.inner()),
+        )?)
     }
 
     pub(crate) fn iter_batch_transfers(&self) -> Result<Vec<DbBatchTransfer>, Error> {
-        Ok(block_on(BatchTransfer::find().all(self.inner()))?)
+        Ok(block_on(
+            BatchTransfer::find()
+                .order_by_asc(batch_transfer::Column::Idx)
+                .all(self.inner()),
+        )?)
     }
 
     pub(crate) fn iter_colorings(&self) -> Result<Vec<DbColoring>, Error> {
-        Ok(block_on(Coloring::find().all(self.inner()))?)
+        Ok(block_on(
+            Coloring::find()
+                .order_by_asc(coloring::Column::Idx)
+                .all(self.inner()),
+        )?)
     }
 
     pub(crate) fn iter_media(&self) -> Result<Vec<DbMedia>, Error> {
-        Ok(block_on(Media::find().all(self.inner()))?)
+        Ok(block_on(
+            Media::find()
+                .order_by_asc(media::Column::Idx)
+                .all(self.inner()),
+        )?)
     }
 
     pub(crate) fn iter_invoices(&self) -> Result<Vec<DbInvoice>, Error> {
-        Ok(block_on(Invoice::find().all(self.inner()))?)
+        Ok(block_on(
+            Invoice::find()
+                .order_by_asc(invoice::Column::Idx)
+                .all(self.inner()),
+        )?)
     }
 
     #[cfg(feature = "_online")]
     pub(crate) fn iter_pending_witness_scripts(
         &self,
     ) -> Result<Vec<DbPendingWitnessScript>, Error> {
-        Ok(block_on(PendingWitnessScript::find().all(self.inner()))?)
+        Ok(block_on(
+            PendingWitnessScript::find()
+                .order_by_asc(pending_witness_script::Column::Idx)
+                .all(self.inner()),
+        )?)
     }
 
     #[cfg(feature = "_online")]
@@ -1201,20 +1258,33 @@ impl DbTxn {
         Ok(block_on(
             Txo::find()
                 .filter(txo::Column::PendingWitness.eq(true))
+                .order_by_asc(txo::Column::Idx)
                 .all(self.inner()),
         )?)
     }
 
     pub(crate) fn iter_reserved_txos(&self) -> Result<Vec<DbReservedTxo>, Error> {
-        Ok(block_on(ReservedTxo::find().all(self.inner()))?)
+        Ok(block_on(
+            ReservedTxo::find()
+                .order_by_asc(reserved_txo::Column::Idx)
+                .all(self.inner()),
+        )?)
     }
 
     pub(crate) fn iter_token_medias(&self) -> Result<Vec<DbTokenMedia>, Error> {
-        Ok(block_on(TokenMedia::find().all(self.inner()))?)
+        Ok(block_on(
+            TokenMedia::find()
+                .order_by_asc(token_media::Column::Idx)
+                .all(self.inner()),
+        )?)
     }
 
     pub(crate) fn iter_tokens(&self) -> Result<Vec<DbToken>, Error> {
-        Ok(block_on(Token::find().all(self.inner()))?)
+        Ok(block_on(
+            Token::find()
+                .order_by_asc(token::Column::Idx)
+                .all(self.inner()),
+        )?)
     }
 
     /// The transfers to a reusable invoice.
@@ -1223,20 +1293,31 @@ impl DbTxn {
         Ok(block_on(
             Transfer::find()
                 .filter(transfer::Column::InvoiceIdx.eq(invoice_idx))
+                .order_by_asc(transfer::Column::Idx)
                 .all(self.inner()),
         )?)
     }
 
     pub(crate) fn iter_transfers(&self) -> Result<Vec<DbTransfer>, Error> {
-        Ok(block_on(Transfer::find().all(self.inner()))?)
+        Ok(block_on(
+            Transfer::find()
+                .order_by_asc(transfer::Column::Idx)
+                .all(self.inner()),
+        )?)
     }
 
     pub(crate) fn iter_txos(&self) -> Result<Vec<DbTxo>, Error> {
-        Ok(block_on(Txo::find().all(self.inner()))?)
+        Ok(block_on(
+            Txo::find().order_by_asc(txo::Column::Idx).all(self.inner()),
+        )?)
     }
 
     pub(crate) fn iter_wallet_transactions(&self) -> Result<Vec<DbWalletTransaction>, Error> {
-        Ok(block_on(WalletTransaction::find().all(self.inner()))?)
+        Ok(block_on(
+            WalletTransaction::find()
+                .order_by_asc(wallet_transaction::Column::Idx)
+                .all(self.inner()),
+        )?)
     }
 
     // helper to retrieve transfers for an asset without scanning the full tables
@@ -1258,6 +1339,7 @@ impl DbTxn {
         Ok(block_on(
             Transfer::find()
                 .filter(transfer::Column::AssetTransferIdx.eq(asset_transfer.idx))
+                .order_by_asc(transfer::Column::Idx)
                 .all(self.inner()),
         )?)
     }
@@ -1314,7 +1396,9 @@ impl DbTxn {
         batch_transfer_idxs: Option<&[i32]>,
         asset_filter: &AssetFilter,
     ) -> Result<(DbData, TransportEndpointsByTransfer), Error> {
-        let select = AssetTransfer::find().filter(asset_transfer::Column::UserDriven.eq(true));
+        let select = AssetTransfer::find()
+            .filter(asset_transfer::Column::UserDriven.eq(true))
+            .order_by_asc(asset_transfer::Column::Idx);
         let select = match asset_filter {
             AssetFilter::AnyOrNone => select,
             AssetFilter::None => select.filter(asset_transfer::Column::AssetId.is_null()),
@@ -1345,6 +1429,7 @@ impl DbTxn {
             block_on(
                 BatchTransfer::find()
                     .filter(batch_transfer::Column::Idx.is_in(chunk.iter().copied()))
+                    .order_by_asc(batch_transfer::Column::Idx)
                     .all(self.inner()),
             )
         })?;
@@ -1353,6 +1438,7 @@ impl DbTxn {
             block_on(
                 Transfer::find()
                     .filter(transfer::Column::AssetTransferIdx.is_in(chunk.iter().copied()))
+                    .order_by_asc(transfer::Column::Idx)
                     .all(self.inner()),
             )
         })?;
@@ -1360,6 +1446,7 @@ impl DbTxn {
             block_on(
                 Coloring::find()
                     .filter(coloring::Column::AssetTransferIdx.is_in(chunk.iter().copied()))
+                    .order_by_asc(coloring::Column::Idx)
                     .all(self.inner()),
             )
         })?;
@@ -1370,6 +1457,7 @@ impl DbTxn {
             block_on(
                 Txo::find()
                     .filter(txo::Column::Idx.is_in(chunk.iter().copied()))
+                    .order_by_asc(txo::Column::Idx)
                     .all(self.inner()),
             )
         })?;

@@ -1153,7 +1153,7 @@ fn fail() {
     create_test_data_dir();
     let bitcoin_network = BitcoinNetwork::Regtest;
     let keys = generate_keys(bitcoin_network, WitnessVersion::Taproot);
-    let mut wallet_nia = Wallet::new(
+    let mut wallet_nia = open_wallet(
         WalletData {
             data_dir: get_test_data_dir_string(),
             bitcoin_network,
@@ -1200,7 +1200,7 @@ fn fail() {
     assert_eq!(transfer_data_recv.status, TransferStatus::Settled);
     assert_eq!(transfer_data_send.status, TransferStatus::Settled);
     drop(party_nia);
-    let mut wallet_nia = Wallet::new(
+    let mut wallet_nia = open_wallet(
         WalletData {
             data_dir: get_test_data_dir_string(),
             bitcoin_network,

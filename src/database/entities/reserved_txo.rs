@@ -2,6 +2,8 @@
 
 use sea_orm::entity::prelude::*;
 
+use crate::database::columns::impl_model;
+
 #[derive(Copy, Clone, Default, Debug, DeriveEntity)]
 pub struct Entity;
 
@@ -11,7 +13,7 @@ impl EntityName for Entity {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, DeriveModel, DeriveActiveModel, Eq)]
+#[derive(Clone, Debug, PartialEq, DeriveActiveModel, Eq)]
 pub struct Model {
     pub idx: i32,
     pub txid: String,
@@ -19,6 +21,14 @@ pub struct Model {
     pub reserved_for_vanilla: Option<i32>,
     pub reserved_for_colored: Option<i32>,
 }
+
+impl_model!(
+    idx => Idx,
+    txid => Txid,
+    vout => Vout,
+    reserved_for_vanilla => ReservedForVanilla,
+    reserved_for_colored => ReservedForColored,
+);
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveColumn)]
 pub enum Column {

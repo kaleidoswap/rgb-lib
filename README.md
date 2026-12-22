@@ -87,9 +87,12 @@ master fingerprint and account xpubs); `Wallet::new_postgres` and
 one. A wallet never changes database type silently: a wallet created on SQLite
 doesn't open on PostgreSQL, and vice versa.
 
-This is a work in progress: the schema migrations don't run on PostgreSQL yet,
-files such as consignments are still kept in the wallet directory, and the file
-and VSS backups are refused for these wallets.
+This is a work in progress: files such as consignments and PSBTs are still kept
+in the wallet directory, which is needed along with the database to recover a
+wallet, and the file and VSS backups are refused for these wallets. Nothing
+prevents two hosts from opening the same wallet yet, which must be avoided.
+
+PostgreSQL 16 or later is expected.
 
 ## Language bindings
 Bindings for other languages are available. Check the [bindings] directory.
@@ -105,6 +108,14 @@ This command will run five [bitcoind] nodes, five [electrs] nodes, one
 [nginx] server (serving reject lists), an EVM ([anvil]) node and a PostgreSQL
 server (for the `postgres` feature), in order to
 perform integration tests in regtest and custom signet environments.
+
+The database tests run on both SQLite and PostgreSQL, while the wallets of the
+other ones are stored in SQLite. To run the latter on PostgreSQL wallets, set
+the `RGB_LIB_TEST_DATABASE` environment variable to `postgres`, leaving out the
+tests that need SQLite:
+```sh
+RGB_LIB_TEST_DATABASE=postgres cargo test --all-features wallet::test::send::
+```
 
 Services will not be stopped automatically after the test run. To stop them and
 remove all containers, from the project root execute:
