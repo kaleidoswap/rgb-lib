@@ -1196,7 +1196,7 @@ pub(crate) fn restart_party(party: SinglesigParty) -> SinglesigParty {
     let wallet_data = party.wallet.get_wallet_data();
     let keys = party.wallet.get_keys();
     drop(party);
-    let mut wallet = Wallet::new(wallet_data, keys).expect("wallet recreate failed");
+    let mut wallet = open_wallet(wallet_data, keys).expect("wallet recreate failed");
     let online = wallet
         .go_online(test_go_online_options(None))
         .expect("go_online after recreate failed");
