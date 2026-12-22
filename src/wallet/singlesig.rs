@@ -243,13 +243,29 @@ impl Wallet {
     /// Returns [`Error::WalletAlreadyOpen`] if another instance owns the directory.
     /// Returns [`Error::WalletRestoreIncomplete`] if an interrupted restore needs to be retried.
     pub fn new(wallet_data: WalletData, keys: SinglesigKeys) -> Result<Self, Error> {
+        let db_config = DatabaseConfig::without_settings(wallet_data.database_type)?;
+        Self::new_with_db(wallet_data, keys, db_config)
+    }
+
+    fn new_with_db(
+        wallet_data: WalletData,
+        keys: SinglesigKeys,
+        db_config: DatabaseConfig,
+    ) -> Result<Self, Error> {
         let descriptors = keys.build_descriptors(&wallet_data.bitcoin_network)?;
         if wallet_data.max_allocations_per_utxo == 0 {
             return Err(Error::NoMaxAllocationsPerUtxo);
         }
         let (wallet_dir, directory_lock) =
             lock_wallet_dir(&wallet_data.data_dir, &keys.master_fingerprint, true)?;
-        Self::new_locked(wallet_data, keys, wallet_dir, directory_lock, descriptors)
+        Self::new_locked(
+            wallet_data,
+            keys,
+            wallet_dir,
+            directory_lock,
+            descriptors,
+            db_config,
+        )
     }
 
     fn new_locked(
@@ -258,6 +274,7 @@ impl Wallet {
         wallet_dir: PathBuf,
         directory_lock: fs::File,
         descriptors: (WalletDescriptors, bool),
+        db_config: DatabaseConfig,
     ) -> Result<Self, Error> {
         let wdata = wallet_data.clone();
 
@@ -290,7 +307,7 @@ impl Wallet {
         }
 
         // setup rgb-lib DB
-        let database = setup_db(&wallet_dir)?;
+        let database = db_config.setup(&wallet_dir, &WalletManifest::new(&wallet_data, &keys))?;
 
         // setup the BDK wallet, persisting its data inside the rgb-lib DB
         let bdk_wallet = setup_bdk(
@@ -379,6 +396,22 @@ impl Wallet {
         master_fingerprint: &str,
         mnemonic: Option<String>,
     ) -> Result<Self, Error> {
+        Self::load_with_db(
+            data_dir,
+            master_fingerprint,
+            mnemonic,
+            DatabaseConfig::without_settings,
+        )
+    }
+
+    /// Load the wallet, whose database settings `db_config` gives from the database type recorded
+    /// in its manifest.
+    fn load_with_db(
+        data_dir: &str,
+        master_fingerprint: &str,
+        mnemonic: Option<String>,
+        db_config: impl FnOnce(DatabaseType) -> Result<DatabaseConfig, Error>,
+    ) -> Result<Self, Error> {
         let (wallet_dir, directory_lock) = lock_wallet_dir(data_dir, master_fingerprint, false)?;
         let manifest = WalletManifest::read(&wallet_dir)?;
         // a manifest reached via a renamed wallet directory would make `new` set up a second,
@@ -386,9 +419,102 @@ impl Wallet {
         if manifest.master_fingerprint != master_fingerprint {
             return Err(Error::FingerprintMismatch);
         }
+        let db_config = db_config(manifest.database_type)?;
         let (wallet_data, keys) = manifest.into_parts(data_dir.to_string(), mnemonic);
         let descriptors = keys.build_descriptors(&wallet_data.bitcoin_network)?;
-        Self::new_locked(wallet_data, keys, wallet_dir, directory_lock, descriptors)
+        Self::new_locked(
+            wallet_data,
+            keys,
+            wallet_dir,
+            directory_lock,
+            descriptors,
+            db_config,
+        )
+    }
+
+    /// Initialize a PostgreSQL database for the singlesig wallet described by `wallet_data` and
+    /// `keys`, whose `database_type` must be [`DatabaseType::Postgres`].
+    ///
+    /// This creates the wallet's tables and records the wallet's identity (bitcoin network, master
+    /// fingerprint and account xpubs) in the database, which [`Wallet::new_postgres`] and
+    /// [`Wallet::load_postgres`] then check. Opening a wallet never initializes a database, so
+    /// this must be called once, before the wallet is first opened.
+    ///
+    /// The wallet directory isn't touched.
+    ///
+    /// Returns [`Error::DatabaseAlreadyInitialized`] if the database already holds this wallet,
+    /// leaving it unchanged, or a mismatch error ([`Error::FingerprintMismatch`],
+    /// [`Error::BitcoinNetworkMismatch`] or [`Error::WalletSettingMismatch`]) if it holds another
+    /// one. An initialization that was interrupted is completed.
+    #[cfg(feature = "postgres")]
+    pub fn create_postgres_store(
+        wallet_data: &WalletData,
+        keys: &SinglesigKeys,
+        config: &PostgresConfig,
+    ) -> Result<(), Error> {
+        Self::require_postgres(wallet_data.database_type)?;
+        keys.build_descriptors(&wallet_data.bitcoin_network)?;
+        if wallet_data.max_allocations_per_utxo == 0 {
+            return Err(Error::NoMaxAllocationsPerUtxo);
+        }
+        let identity = WalletManifest::new(wallet_data, keys);
+        crate::database::postgres::create_store(config, &(&identity).into())
+    }
+
+    /// Open the singlesig wallet described by `wallet_data` and `keys`, whose data is in the
+    /// PostgreSQL database reached with `config`. The `database_type` of `wallet_data` must be
+    /// [`DatabaseType::Postgres`].
+    ///
+    /// This works as [`Wallet::new`] does, except that the database must have been initialized
+    /// for this wallet by [`Wallet::create_postgres_store`]: the identity recorded there is checked
+    /// before the database is used, and its schema is then brought up to date.
+    ///
+    /// Returns [`Error::DatabaseNotInitialized`] if the database holds no wallet, or a mismatch
+    /// error ([`Error::FingerprintMismatch`], [`Error::BitcoinNetworkMismatch`] or
+    /// [`Error::WalletSettingMismatch`]) if it holds another one, in both cases leaving it
+    /// unchanged. A wallet created on SQLite isn't opened on PostgreSQL, and vice versa: that
+    /// fails with [`Error::WalletSettingMismatch`] for the `database_type` setting.
+    #[cfg(feature = "postgres")]
+    pub fn new_postgres(
+        wallet_data: WalletData,
+        keys: SinglesigKeys,
+        config: PostgresConfig,
+    ) -> Result<Self, Error> {
+        Self::require_postgres(wallet_data.database_type)?;
+        Self::new_with_db(wallet_data, keys, DatabaseConfig::Postgres(config))
+    }
+
+    /// Load an existing singlesig wallet whose data is in the PostgreSQL database reached with
+    /// `config`, as [`Wallet::load`] does for one in SQLite.
+    ///
+    /// The checks of [`Wallet::new_postgres`] apply.
+    #[cfg(feature = "postgres")]
+    pub fn load_postgres(
+        data_dir: &str,
+        master_fingerprint: &str,
+        mnemonic: Option<String>,
+        config: PostgresConfig,
+    ) -> Result<Self, Error> {
+        Self::load_with_db(data_dir, master_fingerprint, mnemonic, |database_type| {
+            match database_type {
+                DatabaseType::Postgres => Ok(DatabaseConfig::Postgres(config)),
+                DatabaseType::Sqlite => Err(Error::WalletSettingMismatch {
+                    setting: s!("database_type"),
+                    expected: format!("{:?}", DatabaseType::Sqlite),
+                    provided: format!("{:?}", DatabaseType::Postgres),
+                }),
+            }
+        })
+    }
+
+    #[cfg(feature = "postgres")]
+    fn require_postgres(database_type: DatabaseType) -> Result<(), Error> {
+        if database_type != DatabaseType::Postgres {
+            return Err(Error::UnsupportedDatabaseOperation {
+                details: s!("the wallet data must have the Postgres database type"),
+            });
+        }
+        Ok(())
     }
 
     /// Return the bitcoin keys of the wallet.

@@ -422,25 +422,24 @@ async fn persist_changeset(
 mod tests {
     use super::*;
 
-    use crate::wallet::core::RGB_LIB_DB_NAME;
+    use crate::database::test::store::{TestStore, backend_tests};
+
+    backend_tests!(
+        changeset_round_trip,
+        partial_tx_changeset_keeps_stored_columns,
+        last_revealed_never_regresses,
+        on_commit_runs_only_when_committed,
+        #[cfg(feature = "_online")]
+        savepoint_rolls_back_only_on_error,
+    );
 
     const TPUB: &str = "tpubD6NzVbkrYhZ4WLczPJWReQycCJdd6YVWXubbVUFnJ5KgU5MDQrD998ZJLSmaB7GVcCnJSDWprxmrGkJ6SvgQC6QAffVpqSvonXmeizXcrkN";
-
-    fn test_db() -> (RgbLibDatabase, TempDir) {
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join(RGB_LIB_DB_NAME);
-        let connection_string = format!("sqlite:{}?mode=rwc", db_path.display());
-        let connection = block_on(Database::connect(connection_string)).unwrap();
-        block_on(Migrator::up(&connection, None)).unwrap();
-        (RgbLibDatabase::new(connection), dir)
-    }
 
     // Persist a fully-populated ChangeSet and read it back, exercising every table (wallet-level,
     // locked outpoints, blocks, tx_graph, anchors, txouts, indexer) which the offline wallet tests
     // do not reach.
-    #[test]
-    fn changeset_round_trip() {
-        let (db, _dir) = test_db();
+    fn changeset_round_trip(store: TestStore) {
+        let db = store.open();
 
         let tx = BdkTransaction {
             version: Version::TWO,
@@ -512,9 +511,8 @@ mod tests {
 
     // A changeset carries any subset of a transaction's columns: writing one must not blank out
     // the others, since raw bytes and each timestamp arrive in separate maps.
-    #[test]
-    fn partial_tx_changeset_keeps_stored_columns() {
-        let (db, _dir) = test_db();
+    fn partial_tx_changeset_keeps_stored_columns(store: TestStore) {
+        let db = store.open();
 
         let tx = BdkTransaction {
             version: Version::TWO,
@@ -563,9 +561,8 @@ mod tests {
     // `last_revealed` must never regress: BDK's `ChangeSet::merge` keeps the greater value, so
     // the persisted one has to as well, or a writer holding a stale index would un-reveal indices
     // that have already been handed out.
-    #[test]
-    fn last_revealed_never_regresses() {
-        let (db, _dir) = test_db();
+    fn last_revealed_never_regresses(store: TestStore) {
+        let db = store.open();
         let descriptor_id = DescriptorId::from_str(&"03".repeat(32)).unwrap();
 
         let persist = |last_revealed: u32| {
@@ -598,9 +595,8 @@ mod tests {
     // Callbacks registered on a transaction must run only if it commits: nothing still holding
     // the BDK changes (the in-memory pending buffer, its on-disk copy, the legacy store) may be
     // discarded before they are durably in the DB.
-    #[test]
-    fn on_commit_runs_only_when_committed() {
-        let (db, _dir) = test_db();
+    fn on_commit_runs_only_when_committed(store: TestStore) {
+        let db = store.open();
 
         let committed = Arc::new(AtomicBool::new(false));
         let txn = db.begin_transaction().unwrap();
@@ -621,9 +617,8 @@ mod tests {
     // A failing savepoint must roll back only its own changes and callbacks, while a succeeding
     // one keeps them, with its callbacks running only once the enclosing transaction commits.
     #[cfg(feature = "_online")]
-    #[test]
-    fn savepoint_rolls_back_only_on_error() {
-        let (db, _dir) = test_db();
+    fn savepoint_rolls_back_only_on_error(store: TestStore) {
+        let db = store.open();
 
         let changeset_with_tx = |out: u8| {
             let tx = BdkTransaction {

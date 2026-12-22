@@ -71,6 +71,29 @@ the operations captured in that snapshot as backed up. The
 signing key derives the encryption key, so it must be recoverable independently
 of the encrypted backup. Keep the mnemonic outside the wallet backup as before.
 
+## PostgreSQL database (experimental)
+
+By default a wallet keeps its database in SQLite, inside the wallet directory.
+The optional `postgres` feature lets a singlesig wallet keep it in PostgreSQL
+instead, for server deployments where the wallet data must outlive the host. It
+isn't enabled by the `all` feature nor by the language bindings.
+
+Such a wallet has the `Postgres` database type and takes its connection settings
+(`PostgresConfig`) at runtime: they're never written to the wallet directory or
+manifest. The database must be initialized explicitly, once, with
+`Wallet::create_postgres_store`, which records the wallet's identity (network,
+master fingerprint and account xpubs); `Wallet::new_postgres` and
+`Wallet::load_postgres` then refuse a database that holds no wallet or another
+one. A wallet never changes database type silently: a wallet created on SQLite
+doesn't open on PostgreSQL, and vice versa.
+
+This is a work in progress: files such as consignments and PSBTs are still kept
+in the wallet directory, which is needed along with the database to recover a
+wallet, and the file and VSS backups are refused for these wallets. Nothing
+prevents two hosts from opening the same wallet yet, which must be avoided.
+
+PostgreSQL 16 or later is expected.
+
 ## Language bindings
 Bindings for other languages are available. Check the [bindings] directory.
 
@@ -82,8 +105,17 @@ cargo test --workspace --all-features
 
 This command will run five [bitcoind] nodes, five [electrs] nodes, one
 [esplora] node, four [RGB proxy] instances, one [RGB multisig hub] instance, an
-[nginx] server (serving reject lists) and an EVM ([anvil]) node, in order to
+[nginx] server (serving reject lists), an EVM ([anvil]) node and a PostgreSQL
+server (for the `postgres` feature), in order to
 perform integration tests in regtest and custom signet environments.
+
+The database tests run on both SQLite and PostgreSQL, while the wallets of the
+other ones are stored in SQLite. To run the latter on PostgreSQL wallets, set
+the `RGB_LIB_TEST_DATABASE` environment variable to `postgres`, leaving out the
+tests that need SQLite:
+```sh
+RGB_LIB_TEST_DATABASE=postgres cargo test --all-features wallet::test::send::
+```
 
 Services will not be stopped automatically after the test run. To stop them and
 remove all containers, from the project root execute:

@@ -395,7 +395,7 @@ fn consistency_check_fail_bitcoins() {
     // introduce asset inconsistency by spending UTXOs from other instance of the same wallet,
     // simulating a wallet used on multiple devices (which needs to be avoided to prevent asset
     // loss)
-    let mut party_empty = offline_party!(Wallet::new(wallet_data_empty, keys.clone()).unwrap());
+    let mut party_empty = offline_party!(open_wallet(wallet_data_empty, keys.clone()).unwrap());
     let online_empty = party_empty.go_online(false, None);
     let mut party_empty = party!(party_empty.wallet, online_empty);
     let request = party_empty.wallet.bdk_wallet().start_full_scan();
@@ -413,13 +413,13 @@ fn consistency_check_fail_bitcoins() {
 
     // detect asset inconsistency
     let err = "spent bitcoins with another wallet";
-    let mut party_prefill = offline_party!(Wallet::new(wallet_data_prefill, keys.clone()).unwrap());
+    let mut party_prefill = offline_party!(open_wallet(wallet_data_prefill, keys.clone()).unwrap());
     let result = party_prefill.go_online_result(false, None);
     assert!(matches!(result, Err(Error::Inconsistency { details: e }) if e.contains(err)));
 
     // make sure detection works multiple times (doesn't get reset on first failed check)
     let mut party_prefill_2 =
-        offline_party!(Wallet::new(wallet_data_prefill_2, keys.clone()).unwrap());
+        offline_party!(open_wallet(wallet_data_prefill_2, keys.clone()).unwrap());
     for file in &db_files {
         let src = PathBuf::from(&wallet_dir_prefill).join(file);
         let dst = PathBuf::from(&wallet_dir_prefill_2).join(file);
@@ -486,7 +486,7 @@ fn consistency_check_fail_utxos() {
     // introduce asset inconsistency by spending UTXOs from other instance of the same wallet,
     // simulating a wallet used on multiple devices (which needs to be avoided to prevent asset
     // loss)
-    let mut party_empty = offline_party!(Wallet::new(wallet_data_empty, keys.clone()).unwrap());
+    let mut party_empty = offline_party!(open_wallet(wallet_data_empty, keys.clone()).unwrap());
     let online_empty = party_empty.go_online(false, None);
     let mut party_empty = party!(party_empty.wallet, online_empty);
     let request = party_empty.wallet.bdk_wallet().start_full_scan();
@@ -504,13 +504,13 @@ fn consistency_check_fail_utxos() {
 
     // detect asset inconsistency
     let err = "spent bitcoins with another wallet";
-    let mut party_prefill = offline_party!(Wallet::new(wallet_data_prefill, keys.clone()).unwrap());
+    let mut party_prefill = offline_party!(open_wallet(wallet_data_prefill, keys.clone()).unwrap());
     let result = party_prefill.go_online_result(false, None);
     assert!(matches!(result, Err(Error::Inconsistency { details: e }) if e.contains(err)));
 
     // make sure detection works multiple times (doesn't get reset on first failed check)
     let mut party_prefill_2 =
-        offline_party!(Wallet::new(wallet_data_prefill_2, keys.clone()).unwrap());
+        offline_party!(open_wallet(wallet_data_prefill_2, keys.clone()).unwrap());
     for file in &db_files {
         let src = PathBuf::from(&wallet_dir_prefill).join(file);
         let dst = PathBuf::from(&wallet_dir_prefill_2).join(file);
@@ -563,7 +563,7 @@ fn consistency_check_fail_media() {
 
     // check the first wallet copy works ok
     let mut party_prefill_1 =
-        offline_party!(Wallet::new(wallet_data_prefill_1, keys.clone()).unwrap());
+        offline_party!(open_wallet(wallet_data_prefill_1, keys.clone()).unwrap());
     let result = party_prefill_1.go_online_result(false, None);
     assert!(result.is_ok());
 
@@ -573,7 +573,7 @@ fn consistency_check_fail_media() {
     // detect inconsistency
     let err = "DB media do not match with the ones stored in media directory";
     let mut party_prefill_2 =
-        offline_party!(Wallet::new(wallet_data_prefill_2.clone(), keys.clone()).unwrap());
+        offline_party!(open_wallet(wallet_data_prefill_2.clone(), keys.clone()).unwrap());
     let result = party_prefill_2.go_online_result(false, None);
     assert!(matches!(result, Err(Error::Inconsistency { details: e }) if e == err));
 
@@ -581,7 +581,7 @@ fn consistency_check_fail_media() {
     let result = copy_dir::copy_dir(wallet_dir_prefill_2, wallet_dir_prefill_3);
     assert!(result.unwrap().is_empty());
     let mut party_prefill_3 =
-        offline_party!(Wallet::new(wallet_data_prefill_3, keys.clone()).unwrap());
+        offline_party!(open_wallet(wallet_data_prefill_3, keys.clone()).unwrap());
     let result = party_prefill_3.go_online_result(false, None);
     assert!(matches!(result, Err(Error::Inconsistency { details: e }) if e == err));
 }
@@ -673,7 +673,7 @@ fn on_off_online() {
     drop(party);
 
     // re-instantiate wallet and go back online
-    let mut party = offline_party!(Wallet::new(wallet_data, keys.clone()).unwrap());
+    let mut party = offline_party!(open_wallet(wallet_data, keys.clone()).unwrap());
     party.go_online(false, None);
 }
 
@@ -958,7 +958,7 @@ fn receive_replaced() {
     let wallet_data = party.wallet.get_wallet_data();
     let keys = party.wallet.get_keys();
     drop(party);
-    let mut reopened = offline_party!(Wallet::new(wallet_data, keys).unwrap());
+    let mut reopened = offline_party!(open_wallet(wallet_data, keys).unwrap());
     reopened.go_online_result(false, None).unwrap();
 }
 
@@ -1015,6 +1015,6 @@ fn witness_receive_replaced() {
     let wallet_data = rcv_party.wallet.get_wallet_data();
     let keys = rcv_party.wallet.get_keys();
     drop(rcv_party);
-    let mut reopened = offline_party!(Wallet::new(wallet_data, keys).unwrap());
+    let mut reopened = offline_party!(open_wallet(wallet_data, keys).unwrap());
     reopened.go_online_result(false, None).unwrap();
 }

@@ -736,7 +736,7 @@ mod utils;
 pub(crate) use utils::anvil::*;
 #[cfg(feature = "_online")]
 pub(crate) use utils::chain::*;
-pub(crate) use utils::{api::*, helpers::*};
+pub(crate) use utils::{api::*, backend::*, helpers::*};
 
 // API tests
 #[cfg(feature = "electrum")]
@@ -820,6 +820,8 @@ mod multisig;
 mod new;
 #[cfg(feature = "electrum")]
 mod onchain_swap;
+#[cfg(feature = "postgres")]
+mod postgres;
 #[cfg(feature = "electrum")]
 mod refresh;
 #[cfg(feature = "electrum")]
