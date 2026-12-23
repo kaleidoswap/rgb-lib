@@ -160,6 +160,11 @@ pub enum Error {
     #[error("The database has already been initialized")]
     DatabaseAlreadyInitialized,
 
+    /// The database isn't empty, so no wallet can be imported into it
+    #[cfg(feature = "postgres")]
+    #[error("The database is not empty")]
+    DatabaseNotEmpty,
+
     /// The database holds no wallet: it has to be initialized explicitly before opening a wallet
     /// on it
     #[cfg(feature = "postgres")]
@@ -582,6 +587,14 @@ pub enum Error {
     #[error("Invalid PostgreSQL config: {details}")]
     InvalidPostgresConfig {
         /// Error details, which never include the connection URL
+        details: String,
+    },
+
+    /// The file is not a valid export of a PostgreSQL wallet database
+    #[cfg(feature = "postgres")]
+    #[error("Invalid PostgreSQL export: {details}")]
+    InvalidPostgresExport {
+        /// Error details
         details: String,
     },
 
@@ -1182,6 +1195,23 @@ pub enum Error {
         /// The directory path
         path: String,
     },
+
+    /// Another instance of the wallet holds its lease on the PostgreSQL database, possibly on
+    /// another host
+    #[cfg(feature = "postgres")]
+    #[error(
+        "Another instance of the wallet is using the database (lease expires in {expires_in_secs} s)"
+    )]
+    WalletLeaseHeld {
+        /// Seconds until the lease expires, unless it's renewed
+        expires_in_secs: u64,
+    },
+
+    /// Another instance of the wallet has taken over the PostgreSQL database, so this one has
+    /// stopped and must be closed
+    #[cfg(feature = "postgres")]
+    #[error("Another instance of the wallet has taken over the database")]
+    WalletLeaseLost,
 
     /// A restore was interrupted; restore the backup again
     #[error("Wallet restore is incomplete; restore the backup again: {path}")]

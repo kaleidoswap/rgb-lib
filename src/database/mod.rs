@@ -1,7 +1,11 @@
 mod bdk;
 pub(crate) mod columns;
 pub(crate) mod entities;
+#[cfg(feature = "postgres")]
+pub(crate) mod export;
 pub(crate) mod files;
+#[cfg(feature = "postgres")]
+pub(crate) mod lease;
 #[cfg(feature = "postgres")]
 pub(crate) mod operations;
 #[cfg(feature = "postgres")]
@@ -430,6 +434,10 @@ impl RgbLibDatabase {
     }
 
     pub(crate) fn begin_transaction(&self) -> Result<DbTxn, Error> {
+        #[cfg(feature = "postgres")]
+        if let Some(files) = &self.files {
+            files.lease().check()?;
+        }
         #[cfg(feature = "vss")]
         let state_guard = self.state_guard();
         Ok(DbTxn {
@@ -570,7 +578,8 @@ impl DbTxn {
                 };
                 operations::set_accepted(&txn, &work.accepted_txids)?;
                 changes = files.take_changes(work.files)?;
-                files::postgres::write(&txn, &changes)
+                files::postgres::write(&txn, &changes)?;
+                files.lease().renew(&txn)
             });
             let res = match res {
                 Ok(()) => block_on(txn.commit()).map_err(Error::from),

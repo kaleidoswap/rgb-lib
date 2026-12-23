@@ -55,7 +55,7 @@ fn query(connection: &DatabaseConnection, sql: &str) -> Vec<QueryResult> {
     block_on(connection.query_all_raw(Statement::from_string(backend, sql))).unwrap()
 }
 
-fn execute(connection: &DatabaseConnection, sql: &str) -> Result<(), DbErr> {
+pub(super) fn execute(connection: &DatabaseConnection, sql: &str) -> Result<(), DbErr> {
     block_on(connection.execute_unprepared(sql)).map(|_| ())
 }
 
@@ -116,7 +116,7 @@ const REJECT_LIST_URL: &str = r#"https://example.org/"list"\1"#;
 /// upgraded data is the same from any of them. The exceptions are the pending send, which fails if
 /// it was started before the `proxy_v1` migration, and the reject list, which the first versions
 /// didn't store.
-fn seed(connection: &DatabaseConnection) {
+pub(super) fn seed(connection: &DatabaseConnection) {
     let ins = |table: &str, row: &[(&str, Val)]| insert(connection, table, row);
     let blob = |byte: u8| Blob(vec![byte; 32]);
     let vout = || Int(u32::MAX.into());
@@ -363,9 +363,9 @@ fn seed(connection: &DatabaseConnection) {
 }
 
 /// The rows of each table as text, by column.
-type Dump = BTreeMap<String, Vec<BTreeMap<String, Option<String>>>>;
+pub(super) type Dump = BTreeMap<String, Vec<BTreeMap<String, Option<String>>>>;
 
-fn dump(connection: &DatabaseConnection) -> Dump {
+pub(super) fn dump(connection: &DatabaseConnection) -> Dump {
     let postgres = connection.get_database_backend() == DatabaseBackend::Postgres;
     columns(connection)
         .into_iter()

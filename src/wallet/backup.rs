@@ -3,7 +3,7 @@ use super::*;
 const BACKUP_BUFFER_LEN_ENCRYPT: usize = 239; // 255 max, leaving 16 for the checksum
 const BACKUP_BUFFER_LEN_DECRYPT: usize = BACKUP_BUFFER_LEN_ENCRYPT + 16;
 const BACKUP_KEY_LENGTH: usize = 32;
-const BACKUP_NONCE_LENGTH: usize = 19;
+pub(crate) const BACKUP_NONCE_LENGTH: usize = 19;
 const BACKUP_VERSION: u8 = 1;
 
 pub(crate) struct BackupPaths {
@@ -59,11 +59,32 @@ pub(crate) struct BackupPubData {
 }
 
 impl BackupPubData {
-    fn nonce(&self) -> Result<[u8; BACKUP_NONCE_LENGTH], InternalError> {
-        let nonce_bytes = self.nonce.as_bytes();
-        nonce_bytes[0..BACKUP_NONCE_LENGTH]
-            .try_into()
-            .map_err(|_| InternalError::Unexpected)
+    /// Generate the salt and the nonce of a new backup.
+    pub(crate) fn generate(scrypt_params: ScryptParams) -> Self {
+        let salt: String = rand::rng()
+            .sample_iter(&Alphanumeric)
+            .take(24)
+            .map(char::from)
+            .collect();
+        let nonce: String = rand::rng()
+            .sample_iter(&Alphanumeric)
+            .take(BACKUP_NONCE_LENGTH)
+            .map(char::from)
+            .collect();
+        Self {
+            scrypt_params,
+            salt,
+            nonce,
+            version: BACKUP_VERSION,
+        }
+    }
+
+    pub(crate) fn nonce(&self) -> Result<[u8; BACKUP_NONCE_LENGTH], InternalError> {
+        self.nonce
+            .as_bytes()
+            .first_chunk()
+            .copied()
+            .ok_or(InternalError::Unexpected)
     }
 }
 
@@ -127,26 +148,11 @@ pub(crate) fn seal_snapshot(
             path: backup_file.to_string_lossy().to_string(),
         });
     }
-    let scrypt_params = scrypt_params.unwrap_or_default();
-    let salt: String = rand::rng()
-        .sample_iter(&Alphanumeric)
-        .take(24)
-        .map(char::from)
-        .collect();
-    let str_params = serde_json::to_string(&scrypt_params).map_err(InternalError::from)?;
+    let backup_pub_data = BackupPubData::generate(scrypt_params.unwrap_or_default());
+    let str_params =
+        serde_json::to_string(&backup_pub_data.scrypt_params).map_err(InternalError::from)?;
     debug!(logger, "using generated scrypt params: {}", str_params);
-    let nonce: String = rand::rng()
-        .sample_iter(&Alphanumeric)
-        .take(BACKUP_NONCE_LENGTH)
-        .map(char::from)
-        .collect();
-    debug!(logger, "using generated nonce: {}", &nonce);
-    let backup_pub_data = BackupPubData {
-        scrypt_params,
-        salt,
-        nonce,
-        version: BACKUP_VERSION,
-    };
+    debug!(logger, "using generated nonce: {}", &backup_pub_data.nonce);
 
     // encrypt the backup file
     debug!(
@@ -900,7 +906,10 @@ pub(crate) fn unzip(zip_path: &PathBuf, path_out: &Path, logger: &Logger) -> Res
     Ok(())
 }
 
-fn get_cypher_secrets(password: &str, backup_pub_data: &BackupPubData) -> Result<Key, Error> {
+pub(crate) fn get_cypher_secrets(
+    password: &str,
+    backup_pub_data: &BackupPubData,
+) -> Result<Key, Error> {
     // hash password using scrypt with the provided salt
     let password_bytes = password.as_bytes();
     let salt = Salt::from_b64(&backup_pub_data.salt).map_err(InternalError::from)?;
@@ -930,7 +939,7 @@ pub(crate) fn stream_be32_nonce(
 }
 
 // A short chunk must mean EOF, not a short read, since it is authenticated as the last chunk.
-fn read_backup_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_backup_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buffer.len() {
         match reader.read(&mut buffer[filled..]) {

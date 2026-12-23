@@ -104,9 +104,21 @@ broadcasting again a transaction the indexer already knows. Check for
 interrupted operations before retrying a failed call: calling e.g.
 `Wallet::send` again starts another operation, which could pay twice.
 
-This is a work in progress: the file and VSS backups are refused for these
-wallets, and nothing prevents two hosts from opening the same wallet yet, which
-must be avoided.
+Only one instance of a wallet can use its database, by holding a lease that each
+write checks and renews. Opening a second one, on any host, fails with
+`Error::WalletLeaseHeld` until the first is closed or, if its host is lost, for
+about a minute. `Wallet::take_over_postgres_store` ends the lease without
+waiting: the instance that held it can't write anything anymore and its methods
+fail with `Error::WalletLeaseLost`.
+
+The file and VSS backups are refused for these wallets. Use the backups of the
+database server or `Wallet::export_postgres_store`, which writes a consistent
+snapshot of the wallet, encrypted, even while the wallet is in use.
+`Wallet::import_postgres_store` imports it into an empty database, on this or
+another server. Never use a wallet from two databases, such as the original one
+and an imported copy: the lease can't detect it, and assets would be lost. As
+with any backup, don't go back to an old one if the wallet has made transfers
+since then.
 
 PostgreSQL 16 or later is expected.
 

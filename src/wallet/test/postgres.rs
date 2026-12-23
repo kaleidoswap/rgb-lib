@@ -10,6 +10,7 @@
 use sea_orm::ConnectionTrait;
 
 use super::*;
+use crate::database::lease::{Lease, LeaseKeeper};
 use crate::database::postgres::{IDENTITY_TABLE, StoreIdentity, write_identity};
 use crate::database::test::store::TestDb;
 use crate::keys::restore_keys;
@@ -608,6 +609,158 @@ fn operations_need_a_postgres_wallet() {
     );
 }
 
+/// Have the lease expire, as when the wallet hasn't been able to renew it.
+fn expire_lease(db: &TestDb) {
+    execute(
+        db,
+        "UPDATE rgb_lib_wallet_lease SET expires_at = clock_timestamp() - interval '1 second'",
+    );
+}
+
+fn assert_lease_held(res: Result<Wallet, Error>) {
+    let err = res.err().unwrap();
+    assert_matches!(err, Error::WalletLeaseHeld { expires_in_secs } if (1..=60).contains(&expires_in_secs));
+}
+
+#[test]
+#[parallel]
+fn only_one_instance_at_a_time() {
+    let db = TestDb::new();
+    let keys = create_store(&db);
+    let (host_1, host_2) = (PrivateDataDir::new(), PrivateDataDir::new());
+    let mut wallet_1 = load(&db, &host_1, &keys);
+    assert_lease_held(load_result(&db, &host_2, &keys));
+    wallet_1.get_address().unwrap();
+
+    // closing the wallet is enough for another host to open it
+    drop(wallet_1);
+    let wallet_2 = load(&db, &host_2, &keys);
+    assert_lease_held(load_result(&db, &host_1, &keys));
+    // a refused opening doesn't release the lease
+    assert_lease_held(load_result(&db, &host_1, &keys));
+    drop(wallet_2);
+    load(&db, &host_1, &keys);
+}
+
+#[test]
+#[parallel]
+fn an_instance_that_lost_the_lease_stops() {
+    let db = TestDb::new();
+    let keys = create_store(&db);
+    let mut wallet_1 = load(&db, &PrivateDataDir::new(), &keys);
+
+    // expiring is not enough: nothing else has used the database
+    expire_lease(&db);
+    let address = wallet_1.get_address().unwrap();
+    assert_lease_held(load_result(&db, &PrivateDataDir::new(), &keys));
+
+    // another instance opens the wallet while this one has a transaction in progress
+    let txn = wallet_1.database().begin_transaction().unwrap();
+    txn.set_media(DbMediaActMod {
+        digest: ActiveValue::Set(s!("digest")),
+        mime: ActiveValue::Set(s!("text/plain")),
+        ..Default::default()
+    })
+    .unwrap();
+    let file = wallet_1.get_wallet_dir().join("transfers").join("a");
+    atomic_write(&file, b"1").unwrap();
+    expire_lease(&db);
+    let mut wallet_2 = load(&db, &PrivateDataDir::new(), &keys);
+    let res = txn.commit();
+    assert_matches!(res, Err(Error::WalletLeaseLost));
+
+    // from now on nothing works
+    assert_matches!(wallet_1.get_address(), Err(Error::WalletLeaseLost));
+    assert_matches!(
+        wallet_1.list_wallet_operations(),
+        Err(Error::WalletLeaseLost)
+    );
+    assert_matches!(
+        wallet_1.database().flush_files(),
+        Err(Error::WalletLeaseLost)
+    );
+    let txn = wallet_2.database().begin_transaction().unwrap();
+    assert!(txn.iter_media().unwrap().is_empty());
+    txn.commit().unwrap();
+    assert!(!stored_files(&db).contains_key("transfers/a"));
+
+    // closing it doesn't release the lease of the other one
+    drop(wallet_1);
+    assert_lease_held(load_result(&db, &PrivateDataDir::new(), &keys));
+    assert_ne!(wallet_2.get_address().unwrap(), address);
+}
+
+#[test]
+#[parallel]
+fn take_over_the_database() {
+    let db = TestDb::new();
+    let fingerprint = "aabbccdd";
+    let err = Wallet::take_over_postgres_store(fingerprint, &db.config()).unwrap_err();
+    assert_matches!(err, Error::DatabaseNotInitialized);
+    let keys = create_store(&db);
+    let mut wallet_1 = load(&db, &PrivateDataDir::new(), &keys);
+    let err = Wallet::take_over_postgres_store(fingerprint, &db.config()).unwrap_err();
+    assert_matches!(err, Error::FingerprintMismatch);
+    wallet_1.get_address().unwrap();
+
+    // also what's to be safe before going on is refused, before knowing that the lease is lost
+    Wallet::take_over_postgres_store(&keys.master_fingerprint, &db.config()).unwrap();
+    assert_matches!(
+        wallet_1.database().flush_files(),
+        Err(Error::WalletLeaseLost)
+    );
+    let mut wallet_2 = load(&db, &PrivateDataDir::new(), &keys);
+    assert_matches!(wallet_1.get_address(), Err(Error::WalletLeaseLost));
+    wallet_2.get_address().unwrap();
+}
+
+#[test]
+#[parallel]
+fn lease_is_kept_in_the_background() {
+    let db = TestDb::new();
+    let keys = create_store(&db);
+    let connection = db.config().connect().unwrap();
+    let expired = || {
+        let row = block_on(connection.query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT expires_at IS NULL OR expires_at <= clock_timestamp() AS expired \
+             FROM rgb_lib_wallet_lease",
+        )))
+        .unwrap();
+        row.unwrap().try_get::<bool>("", "expired").unwrap()
+    };
+    let wait_for = |condition: &dyn Fn() -> bool| {
+        let t_0 = std::time::Instant::now();
+        while !condition() {
+            assert!(t_0.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let dir = PrivateDataDir::new();
+    let (logger, _guard) = setup_logger(Path::new(&dir.string()), None).unwrap();
+    let keep = || {
+        LeaseKeeper::start(
+            Lease::acquire(&connection).unwrap(),
+            connection.clone(),
+            Duration::from_millis(50),
+            &logger,
+        )
+        .unwrap()
+    };
+
+    let kept = keep();
+    assert!(!expired());
+    expire_lease(&db);
+    wait_for(&|| !expired());
+    drop(kept);
+    assert!(expired());
+
+    // the loss is noticed without writing anything
+    let kept = keep();
+    Wallet::take_over_postgres_store(&keys.master_fingerprint, &db.config()).unwrap();
+    wait_for(&|| kept.check().is_err());
+}
+
 #[cfg(feature = "electrum")]
 mod online {
     use super::*;
@@ -1024,5 +1177,143 @@ mod online {
         host = host.lose();
         host.party.send_btc(&address, 1000);
         assert_eq!(host.operations().len(), operations.len() + 1);
+    }
+
+    /// Unspents with their allocations and balances, as the wallet reports them.
+    fn state(host: &mut Host, asset_id: &str) -> String {
+        let mut unspents = host.party.list_unspents(false);
+        unspents.sort_by_key(|u| u.utxo.outpoint.to_string());
+        for unspent in &mut unspents {
+            unspent.rgb_allocations.sort_by_key(|a| format!("{a:?}"));
+        }
+        let transfers = host.party.list_transfers(Some(asset_id));
+        format!(
+            "{unspents:#?} {:#?} {:#?} {transfers:#?} {:#?} {:#?}",
+            host.party.get_btc_balance(),
+            host.party.get_asset_balance(asset_id),
+            host.operations(),
+            stored_files(&host.db),
+        )
+        // each host has a wallet directory of its own
+        .replace(&host.data_dir.string(), "")
+    }
+
+    /// Move a wallet to another database and host with a send begun, one waiting for the recipient
+    /// and a transaction interrupted after broadcasting it, then go on with all of them.
+    #[test]
+    #[parallel]
+    fn export_with_pending_operations() {
+        const PASSWORD: &str = "password";
+
+        let mut host = Host::funded();
+        let mut rcv_party = get_funded_party!();
+        let asset_id = host.party.issue_asset_nia(None).asset_id;
+        let other_asset_id = host.party.issue_asset_nia(None).asset_id;
+        let issued = host.party.get_asset_balance(&asset_id).settled;
+
+        let sent_data = rcv_party.blind_receive();
+        let sent = send(
+            &mut host.party,
+            recipient_map(&asset_id, &sent_data, AMOUNT_SMALL),
+            false,
+        )
+        .unwrap();
+        let begun_data = rcv_party.blind_receive();
+        let begun = host
+            .party
+            .send_begin_result(&recipient_map(&other_asset_id, &begun_data, AMOUNT_SMALL))
+            .unwrap();
+        let address = rcv_party.get_address();
+        crash_after_broadcast();
+        assert_crashed(host.party.send_btc_result(&address, 1000));
+        let interrupted = host.interrupted();
+
+        // the wallet doesn't have to be closed
+        let dir = PrivateDataDir::new();
+        let path = Path::new(&dir.string()).join("export");
+        let path = path.to_str().unwrap();
+        let fingerprint = host.keys.master_fingerprint.clone();
+        Wallet::export_postgres_store(&fingerprint, &host.db.config(), path, PASSWORD).unwrap();
+        let before = state(&mut host, &asset_id);
+        let Host {
+            db, keys, party, ..
+        } = host;
+        drop(party);
+        drop(db);
+
+        let db = TestDb::new();
+        Wallet::import_postgres_store(&fingerprint, &db.config(), path, PASSWORD).unwrap();
+        let data_dir = PrivateDataDir::new();
+        let party = Host::party(&db, &data_dir, &keys);
+        let mut host = Host {
+            db,
+            keys,
+            data_dir,
+            party,
+        };
+        assert_eq!(state(&mut host, &asset_id), before);
+
+        host.resume(&interrupted);
+        let signed_psbt = host.party.wallet.sign_psbt(begun.psbt, None).unwrap();
+        host.party
+            .wallet
+            .send_end(host.party.online, signed_psbt)
+            .unwrap();
+        rcv_party.wait_for_refresh(None);
+        host.party.wait_for_refresh(None);
+        mine(false);
+        rcv_party.wait_for_refresh(None);
+        host.party.wait_for_refresh(None);
+        for asset_id in [&asset_id, &other_asset_id] {
+            assert_eq!(rcv_party.get_asset_balance(asset_id).settled, AMOUNT_SMALL);
+            assert_eq!(
+                host.party.get_asset_balance(asset_id).settled,
+                issued - AMOUNT_SMALL
+            );
+        }
+        assert!(
+            host.operations()
+                .iter()
+                .any(|o| o.txid.as_ref() == Some(&sent.txid))
+        );
+        // new rows don't reuse the indexes of earlier ones
+        host.party.issue_asset_nia(None);
+    }
+
+    /// A TX isn't broadcast by an instance that another one has taken over.
+    #[test]
+    #[parallel]
+    fn taken_over_while_sending() {
+        let mut host = Host::funded();
+        let mut rcv_party = get_funded_party!();
+        let asset_id = host.party.issue_asset_nia(None).asset_id;
+        let receive_data = rcv_party.blind_receive();
+        let begin = host
+            .party
+            .send_begin_result(&recipient_map(&asset_id, &receive_data, AMOUNT_SMALL))
+            .unwrap();
+        let signed_psbt = host.party.wallet.sign_psbt(begin.psbt, None).unwrap();
+        let tx = Psbt::from_str(&signed_psbt)
+            .unwrap()
+            .extract_tx_unchecked_fee_rate();
+
+        Wallet::take_over_postgres_store(&host.keys.master_fingerprint, &host.db.config()).unwrap();
+        // the last step before broadcasting, without the ones before noticing
+        let res = host.party.wallet.database().begin_broadcast(&tx);
+        assert_matches!(res, Err(Error::WalletLeaseLost));
+        let res = host
+            .party
+            .wallet
+            .send_end(host.party.online, signed_psbt.clone());
+        assert_matches!(res, Err(Error::WalletLeaseLost));
+
+        // the new instance ends it
+        let mut host = host.lose();
+        host.party
+            .wallet
+            .send_end(host.party.online, signed_psbt)
+            .unwrap();
+        rcv_party.wait_for_refresh(None);
+        host.party.wait_for_refresh(Some(&asset_id));
     }
 }

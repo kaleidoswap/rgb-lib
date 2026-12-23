@@ -108,7 +108,7 @@ impl TestStore {
         match self {
             Self::Sqlite(_) => block_on(Migrator::up(connection, None)).unwrap(),
             #[cfg(feature = "postgres")]
-            Self::Postgres(_) => postgres::migrate(connection).unwrap(),
+            Self::Postgres(_) => postgres::migrate(connection, |_| Ok(())).unwrap(),
         }
     }
 

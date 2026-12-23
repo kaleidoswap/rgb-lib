@@ -1,6 +1,8 @@
 //! Tests of the database layer, run on each backend.
 
 mod data;
+#[cfg(feature = "postgres")]
+mod export;
 mod schema;
 pub(crate) mod store;
 

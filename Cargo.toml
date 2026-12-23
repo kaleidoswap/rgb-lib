@@ -231,7 +231,7 @@ esplora_validation = [
 ]
 # a PostgreSQL wallet database, for server deployments where the wallet data must outlive the
 # host; SQLite stays the default and the only database of builds without this feature
-postgres = ["wallet", "sea-orm/sqlx-postgres", "rgb-lib-migration/postgres"]
+postgres = ["wallet", "sea-orm/sqlx-postgres", "rgb-lib-migration/postgres", "tokio/time"]
 vss = ["wallet", "dep:vss-client", "dep:hkdf", "dep:sha2", "dep:parking_lot", "tokio/rt"]
 camel_case = []
 

@@ -234,13 +234,16 @@ impl RgbLibDatabase {
         let Some(files) = &self.files else {
             return Ok(());
         };
-        block_on(files.journal().execute_raw(stmt(
-            &format!(
-                "UPDATE {BROADCAST_TABLE} SET state = 'rejected', updated_at = $2 WHERE txid = $1"
-            ),
-            vec![txid.into(), now().unix_timestamp().into()],
-        )))?;
-        Ok(())
+        files.flush_with(|txn| {
+            block_on(txn.execute_raw(stmt(
+                &format!(
+                    "UPDATE {BROADCAST_TABLE} SET state = 'rejected', updated_at = $2 \
+                     WHERE txid = $1"
+                ),
+                vec![txid.into(), now().unix_timestamp().into()],
+            )))?;
+            Ok(())
+        })
     }
 }
 

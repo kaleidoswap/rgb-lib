@@ -99,6 +99,7 @@ pub(crate) mod postgres {
     use walkdir::WalkDir;
 
     use super::*;
+    use crate::database::lease::{Lease, LeaseKeeper};
     use crate::database::postgres::stmt;
     use crate::utils::atomic_write;
     use crate::wallet::core::{
@@ -196,6 +197,7 @@ pub(crate) mod postgres {
         /// is in progress. To never wait for that one, which only ends after, the wallet's
         /// transactions write to the tables written here only when they're about to commit.
         journal: DatabaseConnection,
+        lease: LeaseKeeper,
         state: Mutex<State>,
     }
 
@@ -209,6 +211,7 @@ pub(crate) mod postgres {
         pub(crate) fn open(
             connection: &DatabaseConnection,
             journal: DatabaseConnection,
+            lease: LeaseKeeper,
             wallet_dir: &Path,
             logger: &Logger,
         ) -> Result<Arc<Self>, Error> {
@@ -273,6 +276,7 @@ pub(crate) mod postgres {
             let store = Arc::new(Self {
                 wallet_dir: wallet_dir.to_path_buf(),
                 journal,
+                lease,
                 state: Mutex::new(State {
                     stored,
                     changed: BTreeSet::new(),
@@ -290,6 +294,10 @@ pub(crate) mod postgres {
 
         pub(crate) fn journal(&self) -> &DatabaseConnection {
             &self.journal
+        }
+
+        pub(crate) fn lease(&self) -> &Lease {
+            &self.lease
         }
 
         pub(super) fn changed(&self, name: String) {
@@ -376,7 +384,10 @@ pub(crate) mod postgres {
             let changes = self.take_changes(vec![])?;
             let res = (|| {
                 let txn = block_on(self.journal.begin())?;
-                match write(&txn, &changes).and_then(|()| also(&txn)) {
+                let written = write(&txn, &changes)
+                    .and_then(|()| also(&txn))
+                    .and_then(|res| self.lease.renew(&txn).map(|()| res));
+                match written {
                     Ok(res) => {
                         block_on(txn.commit())?;
                         Ok(res)
@@ -395,9 +406,11 @@ pub(crate) mod postgres {
             res
         }
 
+        /// Commit the files that have changed. This checks that the lease is held in any case, as
+        /// what comes next can't be undone.
         pub(crate) fn flush(&self) -> Result<(), Error> {
             if self.state().changed.is_empty() {
-                return Ok(());
+                return self.lease.renew(&self.journal);
             }
             self.flush_with(|_| Ok(()))
         }

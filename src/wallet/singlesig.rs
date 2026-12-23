@@ -507,6 +507,86 @@ impl Wallet {
         Self::new_with_db(wallet_data, keys, DatabaseConfig::Postgres(config))
     }
 
+    /// Take the PostgreSQL database of the wallet with the given fingerprint over from the instance
+    /// using it, so that the wallet can be opened here.
+    ///
+    /// Only one instance of a wallet can use its database: opening another one fails with
+    /// [`Error::WalletLeaseHeld`] until the first is closed or, if its host is lost, about a minute
+    /// later. This is to avoid that wait, or to stop an instance that can't be closed. From then on
+    /// that instance can't change anything in the database and its methods fail with
+    /// [`Error::WalletLeaseLost`]. An operation it was in the middle of may have to be resumed (see
+    /// [`list_interrupted_operations`](Wallet::list_interrupted_operations)).
+    ///
+    /// Returns [`Error::DatabaseNotInitialized`] if the database holds no wallet and
+    /// [`Error::FingerprintMismatch`] if it holds another one.
+    #[cfg(feature = "postgres")]
+    pub fn take_over_postgres_store(
+        master_fingerprint: &str,
+        config: &PostgresConfig,
+    ) -> Result<(), Error> {
+        crate::database::postgres::take_over_store(config, master_fingerprint)
+    }
+
+    /// Export the wallet with the given fingerprint from its PostgreSQL database to a new file at
+    /// `export_path`, encrypted with `password`.
+    ///
+    /// The export is a consistent snapshot of everything the database holds, so the wallet can be
+    /// in use in the meantime, by this or another host. It doesn't include the mnemonic. Nothing is
+    /// recorded in the wallet, whose [`backup_info`](Wallet::backup_info) doesn't take exports into
+    /// account.
+    ///
+    /// Returns [`Error::DatabaseNotInitialized`] if the database holds no wallet,
+    /// [`Error::FingerprintMismatch`] if it holds another one and [`Error::FileAlreadyExists`] if
+    /// there's a file at `export_path`.
+    #[cfg(feature = "postgres")]
+    pub fn export_postgres_store(
+        master_fingerprint: &str,
+        config: &PostgresConfig,
+        export_path: &str,
+        password: &str,
+    ) -> Result<(), Error> {
+        crate::database::export::export_store(
+            config,
+            master_fingerprint,
+            Path::new(export_path),
+            password,
+            Default::default(),
+        )
+    }
+
+    /// Import the wallet with the given fingerprint from a file written by
+    /// [`Wallet::export_postgres_store`] into an empty PostgreSQL database. The wallet can then be
+    /// opened with [`Wallet::load_postgres`], from an empty wallet directory too.
+    ///
+    /// Either the whole wallet is imported or nothing is. An export made by an earlier version of
+    /// rgb-lib is brought up to date.
+    ///
+    /// **Never use a wallet from two databases**: nothing can detect it, and the two would spend
+    /// the same UTXOs and lose assets. Before opening an imported wallet, make sure that the
+    /// database it was exported from is not used anymore. As with any backup, what happened after
+    /// the export is not in it: transfers made since then are unknown to the imported wallet, which
+    /// can lead to a loss of assets too.
+    ///
+    /// Returns [`Error::DatabaseAlreadyInitialized`] if the database holds a wallet,
+    /// [`Error::DatabaseNotEmpty`] if it holds anything else, [`Error::FingerprintMismatch`] if the
+    /// export is of another wallet, [`Error::UnsupportedBackupVersion`] if it was made by a later
+    /// version of rgb-lib, [`Error::WrongPassword`] if it can't be decrypted and
+    /// [`Error::InvalidPostgresExport`] if it's damaged.
+    #[cfg(feature = "postgres")]
+    pub fn import_postgres_store(
+        master_fingerprint: &str,
+        config: &PostgresConfig,
+        export_path: &str,
+        password: &str,
+    ) -> Result<(), Error> {
+        crate::database::export::import_store(
+            config,
+            master_fingerprint,
+            Path::new(export_path),
+            password,
+        )
+    }
+
     #[cfg(feature = "postgres")]
     fn require_postgres(database_type: DatabaseType) -> Result<(), Error> {
         if database_type != DatabaseType::Postgres {

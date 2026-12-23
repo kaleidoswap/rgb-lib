@@ -10,6 +10,8 @@
 //! The database holds the files of the wallet too (see [`files`]), including the manifest, so the
 //! wallet can be opened from an empty directory.
 //!
+//! Only one instance of the wallet can write to the database at a time (see [`lease`]).
+//!
 //! The connection settings are only held in memory, never written to the wallet directory.
 
 use std::fmt;
@@ -22,6 +24,7 @@ use url::Url;
 use super::*;
 use crate::database::entities::bdk_wallet;
 use crate::database::files::postgres::{FILE_TABLE, FileStore, read, write_file};
+use crate::database::lease::{Lease, LeaseKeeper, RENEW_INTERVAL, take_over};
 use crate::database::operations::{BROADCAST_TABLE, OPERATION_TABLE};
 use crate::wallet::WalletManifest;
 use crate::wallet::core::WALLET_MANIFEST_FILE;
@@ -205,6 +208,20 @@ pub(crate) fn read_identity<C: ConnectionTrait>(
     }))
 }
 
+/// The statement creating [`IDENTITY_TABLE`].
+pub(crate) fn create_identity_table() -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {IDENTITY_TABLE} (\
+             id SMALLINT PRIMARY KEY CHECK (id = 1), \
+             format_version SMALLINT NOT NULL, \
+             bitcoin_network TEXT NOT NULL, \
+             master_fingerprint TEXT NOT NULL, \
+             account_xpub_vanilla TEXT NOT NULL, \
+             account_xpub_colored TEXT NOT NULL\
+         )"
+    )
+}
+
 /// Record `identity` in the database, along with the manifest of the wallet, in a transaction of its
 /// own.
 ///
@@ -216,16 +233,7 @@ pub(crate) fn write_identity(
     manifest: Option<&WalletManifest>,
 ) -> Result<bool, Error> {
     let txn = block_on(connection.begin())?;
-    block_on(txn.execute_unprepared(&format!(
-        "CREATE TABLE IF NOT EXISTS {IDENTITY_TABLE} (\
-             id SMALLINT PRIMARY KEY CHECK (id = 1), \
-             format_version SMALLINT NOT NULL, \
-             bitcoin_network TEXT NOT NULL, \
-             master_fingerprint TEXT NOT NULL, \
-             account_xpub_vanilla TEXT NOT NULL, \
-             account_xpub_colored TEXT NOT NULL\
-         )"
-    )))?;
+    block_on(txn.execute_unprepared(&create_identity_table()))?;
     let res = block_on(txn.execute_raw(stmt(
         &format!(
             "INSERT INTO {IDENTITY_TABLE} (id, format_version, bitcoin_network, \
@@ -335,10 +343,21 @@ pub(crate) fn columns() -> Vec<(String, String, ArrayType)> {
     .concat()
 }
 
-/// The statements creating the tables of the data that a wallet in SQLite keeps in files or doesn't
-/// have. The migrations are shared with SQLite, where these tables don't exist.
-fn own_tables() -> [String; 3] {
-    [
+/// The tables, but for the ones telling the version of the schema and who can write.
+pub(crate) fn data_tables() -> Vec<String> {
+    let mut tables: Vec<String> = columns().into_iter().map(|(table, _, _)| table).collect();
+    tables.dedup();
+    // the one the entities don't cover
+    tables.push(s!("reuse_address_index"));
+    tables.extend([IDENTITY_TABLE, FILE_TABLE, OPERATION_TABLE, BROADCAST_TABLE].map(String::from));
+    tables
+}
+
+/// Create the tables of the data that a wallet in SQLite keeps in files or doesn't have. The
+/// migrations are shared with SQLite, where these tables don't exist.
+pub(crate) fn create_own_tables(txn: &DatabaseTransaction) -> Result<(), Error> {
+    for table in [
+        lease::create_table(),
         format!(
             "CREATE TABLE IF NOT EXISTS {FILE_TABLE} (\
                  path TEXT PRIMARY KEY, \
@@ -367,7 +386,35 @@ fn own_tables() -> [String; 3] {
                  updated_at BIGINT NOT NULL\
              )"
         ),
-    ]
+    ] {
+        block_on(txn.execute_unprepared(&table))?;
+    }
+    Ok(())
+}
+
+/// Bring the schema up to date, in a transaction that `before_commit` can still have fail.
+pub(crate) fn migrate(
+    connection: &DatabaseConnection,
+    before_commit: impl FnOnce(&DatabaseTransaction) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let txn = block_on(connection.begin())?;
+    match update_schema(&txn).and_then(|()| before_commit(&txn)) {
+        Ok(()) => Ok(block_on(txn.commit())?),
+        Err(e) => {
+            // in our runtime, as when dropping a DbTxn
+            let _ = block_on(txn.rollback());
+            Err(e)
+        }
+    }
+}
+
+/// Wait for any other transaction changing the schema to end, then keep others from starting until
+/// `txn` ends.
+pub(crate) fn lock_schema(txn: &DatabaseTransaction) -> Result<(), Error> {
+    block_on(txn.execute_unprepared(
+        "SELECT pg_advisory_xact_lock(hashtext('rgb-lib schema ' || current_schema()))",
+    ))?;
+    Ok(())
 }
 
 /// Bring the schema up to date.
@@ -375,12 +422,11 @@ fn own_tables() -> [String; 3] {
 /// On top of running the migrations, which are shared with SQLite, this creates the tables used
 /// here only and has the database reject the values out of range for the unsigned integer columns,
 /// as their types there are signed.
-pub(crate) fn migrate(connection: &DatabaseConnection) -> Result<(), Error> {
-    block_on(Migrator::up(connection, None))?;
-    for table in own_tables() {
-        block_on(connection.execute_unprepared(&table))?;
-    }
-    let existing: HashSet<String> = block_on(connection.query_all_raw(stmt(
+pub(crate) fn update_schema(txn: &DatabaseTransaction) -> Result<(), Error> {
+    lock_schema(txn)?;
+    block_on(Migrator::up(txn, None))?;
+    create_own_tables(txn)?;
+    let existing: HashSet<String> = block_on(txn.query_all_raw(stmt(
         "SELECT conname::text AS name FROM pg_constraint \
          WHERE contype = 'c' AND connamespace = current_schema()::regnamespace",
         vec![],
@@ -397,7 +443,7 @@ pub(crate) fn migrate(connection: &DatabaseConnection) -> Result<(), Error> {
         };
         let name = format!("range-{table}-{column}");
         if !existing.contains(&name) {
-            block_on(connection.execute_unprepared(&format!(
+            block_on(txn.execute_unprepared(&format!(
                 "ALTER TABLE \"{table}\" ADD CONSTRAINT \"{name}\" \
                  CHECK (\"{column}\" BETWEEN 0 AND {max})"
             )))?;
@@ -422,7 +468,7 @@ pub(crate) fn create_store(
             identity.check_stored(&stored)?;
             return Err(Error::DatabaseAlreadyInitialized);
         }
-        migrate(&connection)?;
+        migrate(&connection, |_| Ok(()))?;
         if !write_identity(&connection, &identity, Some(manifest))? {
             let stored = read_identity(&connection)?.expect("identity just found in the DB");
             identity.check_stored(&stored)?;
@@ -434,30 +480,6 @@ pub(crate) fn create_store(
     res
 }
 
-/// Connect to the database of the wallet `identity`, then bring its schema up to date.
-///
-/// Fails with [`Error::DatabaseNotInitialized`] if the database holds no wallet, and with a
-/// mismatch error if it holds another one, in either case before changing anything in it.
-pub(crate) fn open_store(
-    config: &PostgresConfig,
-    identity: &StoreIdentity,
-) -> Result<DatabaseConnection, Error> {
-    let connection = config.connect()?;
-    let res = (|| {
-        let Some(stored) = read_identity(&connection)? else {
-            return Err(Error::DatabaseNotInitialized);
-        };
-        identity.check_stored(&stored)?;
-        migrate(&connection)?;
-        Ok(())
-    })();
-    if let Err(e) = res {
-        block_on(connection.close())?;
-        return Err(e);
-    }
-    Ok(connection)
-}
-
 /// Read the manifest of the wallet with the given fingerprint, to open it without having one.
 pub(crate) fn read_manifest(
     config: &PostgresConfig,
@@ -465,12 +487,7 @@ pub(crate) fn read_manifest(
 ) -> Result<WalletManifest, Error> {
     let connection = config.connect()?;
     let res = (|| {
-        let Some(stored) = read_identity(&connection)? else {
-            return Err(Error::DatabaseNotInitialized);
-        };
-        if stored.master_fingerprint != master_fingerprint {
-            return Err(Error::FingerprintMismatch);
-        }
+        check_fingerprint(&connection, master_fingerprint)?;
         let json = read(&connection, WALLET_MANIFEST_FILE)?.ok_or_else(|| Error::Database {
             details: s!("the database holds no wallet manifest"),
         })?;
@@ -482,20 +499,69 @@ pub(crate) fn read_manifest(
     res
 }
 
-/// Open the database of the wallet described by `manifest`, then make the files in its directory
-/// match the ones in the database.
+/// Open the database of the wallet described by `manifest` and take its lease, then bring its schema
+/// up to date and make the files in its directory match the ones in the database.
+///
+/// Fails with [`Error::DatabaseNotInitialized`] if the database holds no wallet, and with a
+/// mismatch error if it holds another one, in either case before changing anything in it.
 pub(crate) fn open_wallet_store(
     config: &PostgresConfig,
     manifest: &WalletManifest,
     wallet_dir: &Path,
     logger: &Logger,
 ) -> Result<RgbLibDatabase, Error> {
-    let connection = open_store(config, &StoreIdentity::from(manifest))?;
-    let files = FileStore::open(&connection, config.connect_journal()?, wallet_dir, logger)?;
-    Ok(RgbLibDatabase {
-        files: Some(files),
-        ..RgbLibDatabase::new_for_wallet(connection, wallet_dir)?
-    })
+    let connection = config.connect()?;
+    let res = (|| {
+        let Some(stored) = read_identity(&connection)? else {
+            return Err(Error::DatabaseNotInitialized);
+        };
+        StoreIdentity::from(manifest).check_stored(&stored)?;
+        let journal = config.connect_journal()?;
+        let lease = LeaseKeeper::start(
+            Lease::acquire(&connection)?,
+            journal.clone(),
+            RENEW_INTERVAL,
+            logger,
+        )?;
+        migrate(&connection, |txn| lease.renew(txn))?;
+        FileStore::open(&connection, journal, lease, wallet_dir, logger)
+    })();
+    match res {
+        Ok(files) => Ok(RgbLibDatabase {
+            files: Some(files),
+            ..RgbLibDatabase::new_for_wallet(connection, wallet_dir)?
+        }),
+        Err(e) => {
+            block_on(connection.close())?;
+            Err(e)
+        }
+    }
+}
+
+/// End the lease of the wallet with the given fingerprint, whoever holds it.
+pub(crate) fn take_over_store(
+    config: &PostgresConfig,
+    master_fingerprint: &str,
+) -> Result<(), Error> {
+    let connection = config.connect()?;
+    let res =
+        check_fingerprint(&connection, master_fingerprint).and_then(|()| take_over(&connection));
+    block_on(connection.close())?;
+    res
+}
+
+/// Fail unless the database holds the wallet with the given fingerprint.
+pub(crate) fn check_fingerprint<C: ConnectionTrait>(
+    connection: &C,
+    master_fingerprint: &str,
+) -> Result<(), Error> {
+    let Some(stored) = read_identity(connection)? else {
+        return Err(Error::DatabaseNotInitialized);
+    };
+    if stored.master_fingerprint != master_fingerprint {
+        return Err(Error::FingerprintMismatch);
+    }
+    Ok(())
 }
 
 impl RgbLibDatabase {
