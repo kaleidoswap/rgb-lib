@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[cfg(feature = "postgres")]
+use crate::database::postgres::open_wallet_store;
+
 // BDK file store of wallets created before the changeset moved into the rgb-lib DB
 #[cfg(feature = "bdk_file_store_migration")]
 pub(crate) const BDK_DB_NAME: &str = "bdk_db";
@@ -68,7 +71,7 @@ impl WalletManifest {
         Self {
             version: WALLET_MANIFEST_VERSION,
             bitcoin_network: wallet_data.bitcoin_network,
-            database_type: wallet_data.database_type.clone(),
+            database_type: wallet_data.database_type,
             max_allocations_per_utxo: wallet_data.max_allocations_per_utxo,
             supported_schemas: wallet_data.supported_schemas.clone(),
             allow_reckless_schemas: wallet_data.allow_reckless_schemas,
@@ -90,8 +93,12 @@ impl WalletManifest {
         Self::path(wallet_dir).exists()
     }
 
+    pub(crate) fn to_json(&self) -> Result<String, Error> {
+        Ok(serde_json::to_string_pretty(self).map_err(InternalError::from)?)
+    }
+
     pub(crate) fn write(&self, wallet_dir: &Path) -> Result<(), Error> {
-        let json = serde_json::to_string_pretty(self).map_err(InternalError::from)?;
+        let json = self.to_json()?;
         let path = Self::path(wallet_dir);
         if fs::read(&path).is_ok_and(|existing| existing == json.as_bytes()) {
             return Ok(());
@@ -107,15 +114,18 @@ impl WalletManifest {
                 path: manifest_path.to_string_lossy().to_string(),
             });
         }
-        let json = fs::read_to_string(&manifest_path)?;
+        Self::from_json(&fs::read_to_string(&manifest_path)?)
+    }
+
+    pub(crate) fn from_json(json: &str) -> Result<Self, Error> {
         let manifest_version: WalletManifestVersion =
-            serde_json::from_str(&json).map_err(InternalError::from)?;
+            serde_json::from_str(json).map_err(InternalError::from)?;
         if manifest_version.version != WALLET_MANIFEST_VERSION {
             return Err(Error::UnsupportedWalletManifestVersion {
                 version: manifest_version.version.to_string(),
             });
         }
-        serde_json::from_str(&json).map_err(|e| InternalError::from(e).into())
+        serde_json::from_str(json).map_err(|e| InternalError::from(e).into())
     }
 
     // Fail if wallet_data or keys disagree with settings fixed at wallet creation. Settings that
@@ -151,6 +161,7 @@ impl WalletManifest {
         // ordered so the root cause is reported ahead of what it derives: a changed witness
         // version also changes the account xpubs it produces
         check!(
+            database_type,
             master_fingerprint,
             witness_version,
             vanilla_keychain,
@@ -307,6 +318,56 @@ pub(crate) fn setup_rgb(
     }
     txn.commit()?;
     Ok(())
+}
+
+/// Where the database of a wallet being opened is.
+pub(crate) enum DatabaseConfig {
+    /// In SQLite, inside the wallet directory
+    Sqlite,
+    /// In PostgreSQL, reached with these settings
+    #[cfg(feature = "postgres")]
+    Postgres(PostgresConfig),
+}
+
+impl DatabaseConfig {
+    /// The config of a wallet whose database is of the `database_type` type, for the methods that
+    /// take no database settings.
+    pub(crate) fn without_settings(database_type: DatabaseType) -> Result<Self, Error> {
+        match database_type {
+            DatabaseType::Sqlite => Ok(Self::Sqlite),
+            #[cfg(feature = "postgres")]
+            DatabaseType::Postgres => Err(Error::UnsupportedDatabaseOperation {
+                details: s!(
+                    "a wallet stored in PostgreSQL is opened with new_postgres or load_postgres"
+                ),
+            }),
+        }
+    }
+
+    /// Set up the database of the wallet described by `manifest`, in `wallet_dir`.
+    pub(crate) fn setup(
+        &self,
+        wallet_dir: &Path,
+        #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] manifest: &WalletManifest,
+        #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] logger: &Logger,
+    ) -> Result<RgbLibDatabase, Error> {
+        match self {
+            Self::Sqlite => setup_db(wallet_dir),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(config) => {
+                // never let the wallet move to another database silently: a SQLite DB in the
+                // wallet directory means it was created on SQLite
+                if db_exists(wallet_dir) {
+                    return Err(Error::WalletSettingMismatch {
+                        setting: s!("database_type"),
+                        expected: format!("{:?}", DatabaseType::Sqlite),
+                        provided: format!("{:?}", DatabaseType::Postgres),
+                    });
+                }
+                open_wallet_store(config, manifest, wallet_dir, logger)
+            }
+        }
+    }
 }
 
 /// Whether the wallet directory already holds the wallet DB, i.e. the wallet already exists.
@@ -533,10 +594,13 @@ pub(crate) fn setup_bdk<P: AsRef<Path>>(
             wallet
         }
     };
+    for path in &migrated {
+        txn.remove_file_on_commit(path);
+    }
     txn.commit()?;
     // only now that their contents are durably in the DB
     for path in migrated {
-        let _ = fs::remove_file(path);
+        let _ = files::remove_file(&path);
     }
     Ok(bdk_wallet)
 }
@@ -678,13 +742,14 @@ pub trait WalletCore {
             txn.update_bdk_changeset(&guard)?;
         }
         let pending_file = self.wallet_dir().join(BDK_PENDING_FILE);
+        txn.remove_file_on_commit(&pending_file);
         txn.on_commit(move || {
             pending
                 .lock()
                 .expect("bdk_pending is never poisoned")
                 .take();
             // the changes are in the DB now, so the crash-recovery copy is no longer needed
-            let _ = fs::remove_file(pending_file);
+            let _ = files::remove_file(&pending_file);
         });
         Ok(())
     }
@@ -692,7 +757,8 @@ pub trait WalletCore {
     /// Write the pending BDK changes to disk, outside the rgb-lib transaction.
     ///
     /// The file is read back by [`setup_bdk`] and removed once its contents reach the DB. So is
-    /// the temporary file, in case a crash landed between the write and the rename.
+    /// the temporary file, in case a crash landed between the write and the rename. When the
+    /// database is where the files are kept, it's saved there right away.
     fn flush_bdk_pending(&mut self) -> Result<(), Error> {
         let staged = self.bdk_wallet_mut().take_staged();
         let pending = Arc::clone(&self.internals().bdk_pending);
@@ -708,7 +774,8 @@ pub trait WalletCore {
         };
         // a crash mid-write cannot leave a half-written file, which would fail to parse on reload
         // and leave the wallet unopenable
-        atomic_write(&self.wallet_dir().join(BDK_PENDING_FILE), &serialized)
+        atomic_write(&self.wallet_dir().join(BDK_PENDING_FILE), &serialized)?;
+        self.database().flush_files()
     }
 
     /// Persist any pending BDK changes and commit the transaction.

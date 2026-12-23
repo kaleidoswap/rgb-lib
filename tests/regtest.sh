@@ -136,6 +136,21 @@ _wait_for_proxy() {
     done
 }
 
+_wait_for_postgres() {
+    # wait for the PostgreSQL server to accept connections
+    postgres_service_name="$1"
+    start_time=$(date +%s)
+    until $COMPOSE exec -T $postgres_service_name pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; do
+        current_time=$(date +%s)
+        if [ $((current_time - start_time)) -gt $TIMEOUT ]; then
+            echo "Timeout waiting for $postgres_service_name to start"
+            $COMPOSE logs $postgres_service_name
+            exit 1
+        fi
+        sleep 1
+    done
+}
+
 _wait_for_anvil() {
     # wait for anvil to be ready to accept RPC requests
     start_time=$(date +%s)
@@ -174,7 +189,7 @@ prepare_tests_environment() {
     TESTS=1
 
     COMPOSE="$COMPOSE --profile tests --profile vss"
-    EXPOSED_PORTS+=(3001 3002 3003 18444 18445 50002 50003 50004 50005 50006 8094 8140 8141 8081)
+    EXPOSED_PORTS+=(3001 3002 3003 18444 18445 50002 50003 50004 50005 50006 8094 8140 8141 8081 5433)
 
     PROXY_MOD_PROTO="proxy-mod-proto"
     PROXY_MOD_API="proxy-mod-api"
@@ -223,6 +238,8 @@ prepare_tests_environment() {
 
     _wait_for_proxy proxy-auth
     _wait_for_vss_server vss-server
+
+    _wait_for_postgres postgres
 
     _wait_for_anvil
 }

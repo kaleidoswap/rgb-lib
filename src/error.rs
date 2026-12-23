@@ -155,6 +155,22 @@ pub enum Error {
         details: String,
     },
 
+    /// The database already holds a wallet, so it can't be initialized again
+    #[cfg(feature = "postgres")]
+    #[error("The database has already been initialized")]
+    DatabaseAlreadyInitialized,
+
+    /// The database isn't empty, so no wallet can be imported into it
+    #[cfg(feature = "postgres")]
+    #[error("The database is not empty")]
+    DatabaseNotEmpty,
+
+    /// The database holds no wallet: it has to be initialized explicitly before opening a wallet
+    /// on it
+    #[cfg(feature = "postgres")]
+    #[error("The database has not been initialized")]
+    DatabaseNotInitialized,
+
     /// Two proxy authentication key entries resolve to the same proxy URL
     #[error("Duplicate proxy authentication key: {details}")]
     DuplicateProxyAuthKey {
@@ -562,6 +578,22 @@ pub enum Error {
     /// The provided asset precision is invalid
     #[error("Invalid precision: {details}")]
     InvalidPrecision {
+        /// Error details
+        details: String,
+    },
+
+    /// The provided PostgreSQL connection settings are invalid
+    #[cfg(feature = "postgres")]
+    #[error("Invalid PostgreSQL config: {details}")]
+    InvalidPostgresConfig {
+        /// Error details, which never include the connection URL
+        details: String,
+    },
+
+    /// The file is not a valid export of a PostgreSQL wallet database
+    #[cfg(feature = "postgres")]
+    #[error("Invalid PostgreSQL export: {details}")]
+    InvalidPostgresExport {
         /// Error details
         details: String,
     },
@@ -1034,6 +1066,14 @@ pub enum Error {
         schema_id: String,
     },
 
+    /// The wallet has no operation with the given ID
+    #[cfg(feature = "postgres")]
+    #[error("Unknown wallet operation: {operation_id}")]
+    UnknownWalletOperation {
+        /// Operation ID
+        operation_id: String,
+    },
+
     /// The PSBT is not of an operation that the wallet has begun: one begun as a dry run doesn't
     /// count, as that saves nothing
     #[error("Unknown transfer: {txid}")]
@@ -1045,6 +1085,14 @@ pub enum Error {
     /// Address reuse is not supported in the requested context
     #[error("Address reuse is not supported: {details}")]
     UnsupportedAddressReuse {
+        /// Error details
+        details: String,
+    },
+
+    /// The operation is not available for the wallet's database type
+    #[cfg(feature = "postgres")]
+    #[error("Unsupported operation for the database type: {details}")]
+    UnsupportedDatabaseOperation {
         /// Error details
         details: String,
     },
@@ -1148,6 +1196,23 @@ pub enum Error {
         path: String,
     },
 
+    /// Another instance of the wallet holds its lease on the PostgreSQL database, possibly on
+    /// another host
+    #[cfg(feature = "postgres")]
+    #[error(
+        "Another instance of the wallet is using the database (lease expires in {expires_in_secs} s)"
+    )]
+    WalletLeaseHeld {
+        /// Seconds until the lease expires, unless it's renewed
+        expires_in_secs: u64,
+    },
+
+    /// Another instance of the wallet has taken over the PostgreSQL database, so this one has
+    /// stopped and must be closed
+    #[cfg(feature = "postgres")]
+    #[error("Another instance of the wallet has taken over the database")]
+    WalletLeaseLost,
+
     /// A restore was interrupted; restore the backup again
     #[error("Wallet restore is incomplete; restore the backup again: {path}")]
     WalletRestoreIncomplete {
@@ -1205,6 +1270,24 @@ pub(crate) enum IndexerError {
     #[cfg(feature = "esplora_validation")]
     #[error("Esplora error: {0}")]
     Esplora(#[from] EsploraError),
+}
+
+#[cfg(feature = "_online")]
+impl IndexerError {
+    /// Whether, for a TX being broadcast, this is the answer of a node that has refused it, rather
+    /// than an error that leaves unknown whether it got there.
+    pub(crate) fn is_refusal(&self) -> bool {
+        match self {
+            #[cfg(feature = "bitcoind_validation")]
+            Self::Bitcoind(e) => {
+                matches!(e, BitcoindRpcError::JsonRpc(BitcoindJsonRpcError::Rpc(_)))
+            }
+            #[cfg(feature = "electrum_validation")]
+            Self::Electrum(e) => matches!(e, ElectrumError::Protocol(_)),
+            #[cfg(feature = "esplora_validation")]
+            Self::Esplora(e) => matches!(e, EsploraError::HttpResponse { status: 400, .. }),
+        }
+    }
 }
 
 #[cfg(feature = "wallet")]

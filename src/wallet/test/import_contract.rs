@@ -261,7 +261,7 @@ fn fail() {
 
     // unsupported schema
     let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
-    let wallet_nia = Wallet::new(
+    let wallet_nia = open_wallet(
         WalletData {
             data_dir: get_test_data_dir_string(),
             bitcoin_network: BitcoinNetwork::Regtest,
@@ -285,7 +285,7 @@ fn fail() {
 
     // contract of another network
     let keys = generate_keys(BitcoinNetwork::Testnet, WitnessVersion::Taproot);
-    let wallet_testnet = Wallet::new(
+    let wallet_testnet = open_wallet(
         WalletData {
             data_dir: get_test_data_dir_string(),
             bitcoin_network: BitcoinNetwork::Testnet,
