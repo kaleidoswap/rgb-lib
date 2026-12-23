@@ -277,6 +277,8 @@ thread_local! {
     pub(crate) static MOCK_SPV_ONLY: RefCell<bool> = const { RefCell::new(false) };
     pub(crate) static MOCK_CHAIN_TXS: RefCell<HashMap<String, (BdkTransaction, u32)>> = RefCell::new(HashMap::new());
     pub(crate) static MOCK_LOCAL_VERSION: RefCell<Option<String>> = const { RefCell::new(None) };
+    #[cfg(feature = "postgres")]
+    pub(crate) static MOCK_CRASH_AFTER_BROADCAST: RefCell<bool> = const { RefCell::new(false) };
     pub(crate) static MOCK_SEND_END_CRASH: RefCell<Option<()>> = const { RefCell::new(None) };
     pub(crate) static MOCK_SPAM_RECIPIENT_ASSIGNMENTS: RefCell<Option<(u16, u64)>> = const { RefCell::new(None) };
     pub(crate) static MOCK_SPAM_HIDDEN_SPENDS: RefCell<Option<()>> = const { RefCell::new(None) };
@@ -717,6 +719,11 @@ pub fn mock_broadcast_fail() -> bool {
         *n = n.saturating_sub(1);
         fail
     })
+}
+
+#[cfg(all(feature = "postgres", feature = "_online"))]
+pub fn mock_crash_after_broadcast() -> bool {
+    MOCK_CRASH_AFTER_BROADCAST.take()
 }
 
 #[cfg(feature = "_online")]

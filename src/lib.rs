@@ -538,6 +538,8 @@ use crate::api::{
     evm::{EvmClient, MintClaimResolver},
     reject_list::RejectListClient,
 };
+#[cfg(all(feature = "postgres", feature = "_online"))]
+use crate::database::operations::Record as OperationRecord;
 #[cfg(feature = "_validation")]
 use crate::error::IndexerError;
 #[cfg(any(feature = "_online", feature = "rgb_fs_store_migration"))]
@@ -570,6 +572,8 @@ use crate::utils::atomic_write_with;
 use crate::utils::{atomic_tmp_path, atomic_write, create_dir_synced, sync_dir};
 #[cfg(all(test, feature = "wallet"))]
 use crate::wallet::test::RestorePermissions;
+#[cfg(all(test, feature = "postgres", feature = "_online"))]
+use crate::wallet::test::mock_crash_after_broadcast;
 #[cfg(feature = "_online")]
 #[cfg(test)]
 use crate::wallet::test::{
@@ -671,7 +675,7 @@ use crate::{
             wallet_transaction::Model as DbWalletTransaction,
         },
         enums::{ColoringType, RecipientTypeFull, TransportEndpointKind},
-        group_colorings_by_asset_transfer,
+        files, group_colorings_by_asset_transfer,
     },
     encryption::{gen_ed25519, sha256_digest},
     error::InternalError,

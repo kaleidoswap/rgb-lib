@@ -1,6 +1,9 @@
 mod bdk;
 pub(crate) mod columns;
 pub(crate) mod entities;
+pub(crate) mod files;
+#[cfg(feature = "postgres")]
+pub(crate) mod operations;
 #[cfg(feature = "postgres")]
 pub(crate) mod postgres;
 pub(crate) mod rgb;
@@ -337,6 +340,9 @@ impl From<LocalOutput> for DbTxoActMod {
 
 pub struct RgbLibDatabase {
     connection: DatabaseConnection,
+    /// The files of the wallet, if the database holds them.
+    #[cfg(feature = "postgres")]
+    files: Option<Arc<files::postgres::FileStore>>,
     #[cfg(feature = "vss")]
     state_lock: Arc<parking_lot::ReentrantMutex<()>>,
 }
@@ -389,6 +395,8 @@ impl RgbLibDatabase {
     pub(crate) fn new(connection: DatabaseConnection) -> Self {
         Self {
             connection,
+            #[cfg(feature = "postgres")]
+            files: None,
             #[cfg(feature = "vss")]
             state_lock: Arc::new(parking_lot::ReentrantMutex::new(())),
         }
@@ -427,14 +435,32 @@ impl RgbLibDatabase {
         Ok(DbTxn {
             txn: Some(block_on(self.connection.begin())?),
             on_commit: Mutex::new(Vec::new()),
+            #[cfg(feature = "postgres")]
+            files: self.files.clone(),
+            #[cfg(feature = "postgres")]
+            commit_work: Default::default(),
             #[cfg(feature = "vss")]
             _state_guard: Some(state_guard),
         })
     }
 }
 
+/// What is written to the database when a transaction is about to commit.
+#[cfg(feature = "postgres")]
+#[derive(Default)]
+struct CommitWork {
+    /// Files to save with the given content, or to remove, whatever the local ones are.
+    files: Vec<(PathBuf, Option<Vec<u8>>)>,
+    /// IDs of the TXs that the network has accepted.
+    accepted_txids: Vec<String>,
+}
+
 pub struct DbTxn {
     txn: Option<DatabaseTransaction>,
+    #[cfg(feature = "postgres")]
+    files: Option<Arc<files::postgres::FileStore>>,
+    #[cfg(feature = "postgres")]
+    commit_work: Mutex<CommitWork>,
     /// Callbacks run only if the transaction commits (see [Self::on_commit]).
     on_commit: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     #[cfg(feature = "vss")]
@@ -487,6 +513,10 @@ impl DbTxn {
         let mut savepoint = DbTxn {
             txn: Some(block_on(self.inner().begin())?),
             on_commit: Mutex::new(Vec::new()),
+            #[cfg(feature = "postgres")]
+            files: self.files.clone(),
+            #[cfg(feature = "postgres")]
+            commit_work: Default::default(),
             // the outer transaction already holds the (reentrant) wallet state guard
             #[cfg(feature = "vss")]
             _state_guard: None,
@@ -505,17 +535,60 @@ impl DbTxn {
             .lock()
             .expect("on_commit mutex is never poisoned")
             .extend(callbacks);
+        #[cfg(feature = "postgres")]
+        {
+            let work = std::mem::take(&mut *savepoint.commit_work());
+            let mut outer = self.commit_work();
+            outer.files.extend(work.files);
+            outer.accepted_txids.extend(work.accepted_txids);
+        }
         Ok(res)
+    }
+
+    #[cfg(feature = "postgres")]
+    fn commit_work(&self) -> std::sync::MutexGuard<'_, CommitWork> {
+        self.commit_work
+            .lock()
+            .expect("commit_work mutex is never poisoned")
     }
 
     pub(crate) fn commit(mut self) -> Result<(), Error> {
         let txn = self.txn.take().expect("txn already consumed");
+        #[cfg(all(test, feature = "postgres"))]
+        let written_later: Vec<PathBuf>;
         #[cfg(feature = "postgres")]
-        if let Err(e) = postgres::ensure_not_aborted(&txn) {
-            // in our runtime, as on drop
-            let _ = block_on(txn.rollback());
-            return Err(e);
+        {
+            let work = std::mem::take(&mut *self.commit_work());
+            #[cfg(test)]
+            {
+                written_later = work.files.iter().map(|(path, _)| path.clone()).collect();
+            }
+            let mut changes = vec![];
+            let res = postgres::ensure_not_aborted(&txn).and_then(|()| {
+                let Some(files) = &self.files else {
+                    return Ok(());
+                };
+                operations::set_accepted(&txn, &work.accepted_txids)?;
+                changes = files.take_changes(work.files)?;
+                files::postgres::write(&txn, &changes)
+            });
+            let res = match res {
+                Ok(()) => block_on(txn.commit()).map_err(Error::from),
+                Err(e) => {
+                    // in our runtime, as on drop
+                    let _ = block_on(txn.rollback());
+                    Err(e)
+                }
+            };
+            if let Some(files) = &self.files {
+                match &res {
+                    Ok(()) => files.saved(changes),
+                    Err(_) => files.unsaved(changes),
+                }
+            }
+            res?;
         }
+        #[cfg(not(feature = "postgres"))]
         block_on(txn.commit())?;
         let callbacks = std::mem::take(
             &mut *self
@@ -525,6 +598,10 @@ impl DbTxn {
         );
         for callback in callbacks {
             callback();
+        }
+        #[cfg(all(test, feature = "postgres"))]
+        if let Some(files) = &self.files {
+            files.check_changes_recorded(&written_later);
         }
         Ok(())
     }
@@ -558,6 +635,8 @@ impl DbTxn {
     ) -> Result<i32, Error> {
         batch_transfer.updated_at = batch_transfer.created_at.clone();
         let res = block_on(BatchTransfer::insert(batch_transfer).exec(self.inner()))?;
+        #[cfg(feature = "postgres")]
+        self.set_operation(operations::Record::BatchTransfer(res.last_insert_id))?;
         Ok(res.last_insert_id)
     }
 
@@ -695,6 +774,8 @@ impl DbTxn {
         wallet_transaction: DbWalletTransactionActMod,
     ) -> Result<i32, Error> {
         let res = block_on(WalletTransaction::insert(wallet_transaction).exec(self.inner()))?;
+        #[cfg(feature = "postgres")]
+        self.set_operation(operations::Record::WalletTransaction(res.last_insert_id))?;
         Ok(res.last_insert_id)
     }
 

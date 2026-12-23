@@ -83,11 +83,14 @@ jobs:
           wallet::test::create_utxos::
           wallet::test::delete_transfers::
           wallet::test::fail_transfers::
+          wallet::test::htlc_swap_tree::
           wallet::test::inflate::
           wallet::test::invoice_reuse::
           wallet::test::issue_asset
           wallet::test::list_
+          wallet::test::onchain_swap::
           wallet::test::refresh::
+          wallet::test::rust_only::
           wallet::test::send::
           wallet::test::witness_receive::
 

@@ -16,6 +16,18 @@ fn on_postgres() -> bool {
     }
 }
 
+/// Close a wallet. If it's stored in PostgreSQL its directory is deleted too, as nothing in it is
+/// needed to open the wallet again.
+#[cfg(feature = "electrum")]
+pub(crate) fn close_wallet(wallet: Wallet) {
+    let _wallet_dir = wallet.get_wallet_dir();
+    drop(wallet);
+    #[cfg(feature = "postgres")]
+    if on_postgres() {
+        fs::remove_dir_all(_wallet_dir).unwrap();
+    }
+}
+
 /// Open a wallet, creating it if its directory is new.
 ///
 /// To be used by the tests in place of [`Wallet::new`], including to open a wallet again: the

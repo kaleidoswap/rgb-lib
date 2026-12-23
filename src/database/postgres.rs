@@ -7,6 +7,9 @@
 //! [`Wallet::create_postgres_store`](crate::wallet::Wallet::create_postgres_store) does that
 //! explicitly.
 //!
+//! The database holds the files of the wallet too (see [`files`]), including the manifest, so the
+//! wallet can be opened from an empty directory.
+//!
 //! The connection settings are only held in memory, never written to the wallet directory.
 
 use std::fmt;
@@ -18,7 +21,10 @@ use url::Url;
 
 use super::*;
 use crate::database::entities::bdk_wallet;
+use crate::database::files::postgres::{FILE_TABLE, FileStore, read, write_file};
+use crate::database::operations::{BROADCAST_TABLE, OPERATION_TABLE};
 use crate::wallet::WalletManifest;
+use crate::wallet::core::WALLET_MANIFEST_FILE;
 
 /// Version of the [`IDENTITY_TABLE`] layout.
 const IDENTITY_FORMAT_VERSION: i16 = 1;
@@ -71,6 +77,14 @@ impl PostgresConfig {
 
     pub(crate) fn connect(&self) -> Result<DatabaseConnection, Error> {
         Ok(block_on(Database::connect(self.connect_options()))?)
+    }
+
+    /// The connection to commit changes on while a transaction is in progress on the other one. It's
+    /// only made when it's needed and closed soon after.
+    fn connect_journal(&self) -> Result<DatabaseConnection, Error> {
+        let mut opt = self.connect_options();
+        opt.idle_timeout(Duration::from_secs(8)).connect_lazy(true);
+        Ok(block_on(Database::connect(opt))?)
     }
 }
 
@@ -145,7 +159,7 @@ impl StoreIdentity {
     }
 }
 
-fn stmt(sql: &str, values: Vec<sea_orm::Value>) -> Statement {
+pub(crate) fn stmt(sql: &str, values: Vec<sea_orm::Value>) -> Statement {
     Statement::from_sql_and_values(DatabaseBackend::Postgres, sql, values)
 }
 
@@ -191,13 +205,15 @@ pub(crate) fn read_identity<C: ConnectionTrait>(
     }))
 }
 
-/// Record `identity` in the database, in a transaction of its own.
+/// Record `identity` in the database, along with the manifest of the wallet, in a transaction of its
+/// own.
 ///
 /// Returns whether it was written: it isn't when the database already holds an identity, written
 /// by a concurrent initialization.
 pub(crate) fn write_identity(
     connection: &DatabaseConnection,
     identity: &StoreIdentity,
+    manifest: Option<&WalletManifest>,
 ) -> Result<bool, Error> {
     let txn = block_on(connection.begin())?;
     block_on(txn.execute_unprepared(&format!(
@@ -224,8 +240,12 @@ pub(crate) fn write_identity(
             identity.account_xpub_colored.clone().into(),
         ],
     )))?;
+    let written = res.rows_affected() == 1;
+    if written && let Some(manifest) = manifest {
+        write_file(&txn, WALLET_MANIFEST_FILE, manifest.to_json()?.into_bytes())?;
+    }
     block_on(txn.commit())?;
-    Ok(res.rows_affected() == 1)
+    Ok(written)
 }
 
 /// Fail if a statement of `txn` failed.
@@ -315,12 +335,51 @@ pub(crate) fn columns() -> Vec<(String, String, ArrayType)> {
     .concat()
 }
 
+/// The statements creating the tables of the data that a wallet in SQLite keeps in files or doesn't
+/// have. The migrations are shared with SQLite, where these tables don't exist.
+fn own_tables() -> [String; 3] {
+    [
+        format!(
+            "CREATE TABLE IF NOT EXISTS {FILE_TABLE} (\
+                 path TEXT PRIMARY KEY, \
+                 content BYTEA NOT NULL, \
+                 sha256 TEXT NOT NULL\
+             )"
+        ),
+        format!(
+            "CREATE TABLE IF NOT EXISTS {OPERATION_TABLE} (\
+                 operation_id TEXT PRIMARY KEY \
+                     DEFAULT replace(gen_random_uuid()::text, '-', ''), \
+                 batch_transfer_idx INTEGER UNIQUE \
+                     REFERENCES batch_transfer (idx) ON DELETE CASCADE, \
+                 wallet_transaction_idx INTEGER UNIQUE \
+                     REFERENCES wallet_transaction (idx) ON DELETE CASCADE, \
+                 psbt BYTEA, \
+                 created_at BIGINT NOT NULL, \
+                 CHECK (num_nonnulls(batch_transfer_idx, wallet_transaction_idx) = 1)\
+             )"
+        ),
+        format!(
+            "CREATE TABLE IF NOT EXISTS {BROADCAST_TABLE} (\
+                 txid TEXT PRIMARY KEY, \
+                 tx BYTEA NOT NULL, \
+                 state TEXT NOT NULL CHECK (state IN ('attempted', 'rejected', 'accepted')), \
+                 updated_at BIGINT NOT NULL\
+             )"
+        ),
+    ]
+}
+
 /// Bring the schema up to date.
 ///
-/// On top of running the migrations, which are shared with SQLite, this has the database reject
-/// the values out of range for the unsigned integer columns, as their types there are signed.
+/// On top of running the migrations, which are shared with SQLite, this creates the tables used
+/// here only and has the database reject the values out of range for the unsigned integer columns,
+/// as their types there are signed.
 pub(crate) fn migrate(connection: &DatabaseConnection) -> Result<(), Error> {
     block_on(Migrator::up(connection, None))?;
+    for table in own_tables() {
+        block_on(connection.execute_unprepared(&table))?;
+    }
     let existing: HashSet<String> = block_on(connection.query_all_raw(stmt(
         "SELECT conname::text AS name FROM pg_constraint \
          WHERE contype = 'c' AND connamespace = current_schema()::regnamespace",
@@ -347,11 +406,16 @@ pub(crate) fn migrate(connection: &DatabaseConnection) -> Result<(), Error> {
     Ok(())
 }
 
-/// Initialize the database for the wallet `identity`: create the schema, then record the identity.
+/// Initialize the database for the wallet described by `manifest`: create the schema, then record the
+/// identity of the wallet and the manifest.
 ///
 /// A database that already holds a wallet is left untouched. An initialization interrupted before
 /// recording the identity is resumed, as the migrations already applied are skipped.
-pub(crate) fn create_store(config: &PostgresConfig, identity: &StoreIdentity) -> Result<(), Error> {
+pub(crate) fn create_store(
+    config: &PostgresConfig,
+    manifest: &WalletManifest,
+) -> Result<(), Error> {
+    let identity = StoreIdentity::from(manifest);
     let connection = config.connect()?;
     let res = (|| {
         if let Some(stored) = read_identity(&connection)? {
@@ -359,7 +423,7 @@ pub(crate) fn create_store(config: &PostgresConfig, identity: &StoreIdentity) ->
             return Err(Error::DatabaseAlreadyInitialized);
         }
         migrate(&connection)?;
-        if !write_identity(&connection, identity)? {
+        if !write_identity(&connection, &identity, Some(manifest))? {
             let stored = read_identity(&connection)?.expect("identity just found in the DB");
             identity.check_stored(&stored)?;
             return Err(Error::DatabaseAlreadyInitialized);
@@ -394,7 +458,52 @@ pub(crate) fn open_store(
     Ok(connection)
 }
 
+/// Read the manifest of the wallet with the given fingerprint, to open it without having one.
+pub(crate) fn read_manifest(
+    config: &PostgresConfig,
+    master_fingerprint: &str,
+) -> Result<WalletManifest, Error> {
+    let connection = config.connect()?;
+    let res = (|| {
+        let Some(stored) = read_identity(&connection)? else {
+            return Err(Error::DatabaseNotInitialized);
+        };
+        if stored.master_fingerprint != master_fingerprint {
+            return Err(Error::FingerprintMismatch);
+        }
+        let json = read(&connection, WALLET_MANIFEST_FILE)?.ok_or_else(|| Error::Database {
+            details: s!("the database holds no wallet manifest"),
+        })?;
+        WalletManifest::from_json(&String::from_utf8(json).map_err(|_| Error::Database {
+            details: s!("the wallet manifest in the database is not valid UTF-8"),
+        })?)
+    })();
+    block_on(connection.close())?;
+    res
+}
+
+/// Open the database of the wallet described by `manifest`, then make the files in its directory
+/// match the ones in the database.
+pub(crate) fn open_wallet_store(
+    config: &PostgresConfig,
+    manifest: &WalletManifest,
+    wallet_dir: &Path,
+    logger: &Logger,
+) -> Result<RgbLibDatabase, Error> {
+    let connection = open_store(config, &StoreIdentity::from(manifest))?;
+    let files = FileStore::open(&connection, config.connect_journal()?, wallet_dir, logger)?;
+    Ok(RgbLibDatabase {
+        files: Some(files),
+        ..RgbLibDatabase::new_for_wallet(connection, wallet_dir)?
+    })
+}
+
 impl RgbLibDatabase {
+    /// Whether the database holds the files of the wallet and its operations.
+    pub(crate) fn stores_files(&self) -> bool {
+        self.files.is_some()
+    }
+
     /// Fail if the wallet data is in PostgreSQL, where `operation` isn't available.
     pub(crate) fn ensure_not_postgres(&self, operation: &str) -> Result<(), Error> {
         if self.connection.get_database_backend() == DatabaseBackend::Postgres {

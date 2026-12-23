@@ -66,6 +66,8 @@ pub use singlesig::{SinglesigKeys, Wallet};
 
 #[cfg(feature = "postgres")]
 pub use crate::database::postgres::PostgresConfig;
+#[cfg(feature = "postgres")]
+pub use objects::{OperationBroadcast, WalletOperation};
 
 pub(crate) use backup::WalletBackup;
 pub(crate) use core::{

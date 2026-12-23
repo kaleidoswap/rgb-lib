@@ -1195,7 +1195,7 @@ pub(crate) fn test_get_wallet_dir(wallet: &Wallet) -> std::path::PathBuf {
 pub(crate) fn restart_party(party: SinglesigParty) -> SinglesigParty {
     let wallet_data = party.wallet.get_wallet_data();
     let keys = party.wallet.get_keys();
-    drop(party);
+    close_wallet(party.wallet);
     let mut wallet = open_wallet(wallet_data, keys).expect("wallet recreate failed");
     let online = wallet
         .go_online(test_go_online_options(None))

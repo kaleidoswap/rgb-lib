@@ -3121,7 +3121,7 @@ fn invalidate_swap_rejects_invalid_calls() {
 fn reopen_wallet(wallet: Wallet) -> (Wallet, Online) {
     let wallet_data = wallet.get_wallet_data();
     let keys = wallet.get_keys();
-    drop(wallet);
+    close_wallet(wallet);
     let mut wallet = open_wallet(wallet_data, keys).unwrap();
     let online = wallet.go_online(test_go_online_options(None)).unwrap();
     (wallet, online)

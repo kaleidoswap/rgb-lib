@@ -71,7 +71,10 @@ fn columns(connection: &DatabaseConnection) -> BTreeMap<String, BTreeMap<String,
     let mut columns: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for row in query(connection, sql) {
         let table: String = row.try_get("", "t").unwrap();
-        if !["seaql_migrations", "sqlite_sequence"].contains(&table.as_str()) {
+        // the tables only PostgreSQL has are not part of the schema shared by the backends
+        if !["seaql_migrations", "sqlite_sequence"].contains(&table.as_str())
+            && !table.starts_with("rgb_lib_wallet_")
+        {
             columns
                 .entry(table)
                 .or_default()
@@ -563,6 +566,10 @@ fn refresh(store: TestStore) {
     let connection = store.connect();
     store.migrate(&connection);
     seed(&connection);
+    if connection.get_database_backend() == DatabaseBackend::Postgres {
+        // it's not created by the migrations but refers to the tables they create
+        execute(&connection, "DROP TABLE rgb_lib_wallet_operation").unwrap();
+    }
     block_on(Migrator::down(&connection, None)).unwrap();
     assert!(columns(&connection).is_empty());
     store.migrate(&connection);

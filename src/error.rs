@@ -1053,6 +1053,14 @@ pub enum Error {
         schema_id: String,
     },
 
+    /// The wallet has no operation with the given ID
+    #[cfg(feature = "postgres")]
+    #[error("Unknown wallet operation: {operation_id}")]
+    UnknownWalletOperation {
+        /// Operation ID
+        operation_id: String,
+    },
+
     /// The PSBT is not of an operation that the wallet has begun: one begun as a dry run doesn't
     /// count, as that saves nothing
     #[error("Unknown transfer: {txid}")]
@@ -1232,6 +1240,24 @@ pub(crate) enum IndexerError {
     #[cfg(feature = "esplora_validation")]
     #[error("Esplora error: {0}")]
     Esplora(#[from] EsploraError),
+}
+
+#[cfg(feature = "_online")]
+impl IndexerError {
+    /// Whether, for a TX being broadcast, this is the answer of a node that has refused it, rather
+    /// than an error that leaves unknown whether it got there.
+    pub(crate) fn is_refusal(&self) -> bool {
+        match self {
+            #[cfg(feature = "bitcoind_validation")]
+            Self::Bitcoind(e) => {
+                matches!(e, BitcoindRpcError::JsonRpc(BitcoindJsonRpcError::Rpc(_)))
+            }
+            #[cfg(feature = "electrum_validation")]
+            Self::Electrum(e) => matches!(e, ElectrumError::Protocol(_)),
+            #[cfg(feature = "esplora_validation")]
+            Self::Esplora(e) => matches!(e, EsploraError::HttpResponse { status: 400, .. }),
+        }
+    }
 }
 
 #[cfg(feature = "wallet")]

@@ -12,7 +12,7 @@ use super::offline::{
     swap_is_bare_offer, swap_load_state, swap_mpc_entropy, swap_random_blinding,
     swap_require_rgb_destination, swap_restore_input_metadata, swap_save_state,
     swap_side_rgb_output_cost, swap_state_path, swap_tx_fee, swap_validate_extra_outputs,
-    swap_validate_legs, swap_validate_proposal_psbt,
+    swap_validate_legs, swap_validate_proposal_psbt, swap_write_state,
 };
 #[cfg(feature = "_online")]
 use super::online::{
@@ -24,6 +24,8 @@ use super::online::{
     swap_validate_received_transfer, swap_write_consignment_to_file,
 };
 use super::*;
+#[cfg(feature = "postgres")]
+use crate::database::operations::DbOperation;
 #[cfg(feature = "_online")]
 use bdk_wallet::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 
@@ -307,7 +309,16 @@ impl Wallet {
         }
 
         // setup rgb-lib DB
-        let database = db_config.setup(&wallet_dir, &WalletManifest::new(&wallet_data, &keys))?;
+        let database = db_config.setup(
+            &wallet_dir,
+            &WalletManifest::new(&wallet_data, &keys),
+            &logger,
+        )?;
+        // the manifest may just have been taken from the database
+        #[cfg(feature = "postgres")]
+        if database.stores_files() {
+            WalletManifest::check_settings_unchanged(&wallet_dir, &wallet_data, &keys)?;
+        }
 
         // setup the BDK wallet, persisting its data inside the rgb-lib DB
         let bdk_wallet = setup_bdk(
@@ -354,6 +365,7 @@ impl Wallet {
 
         // persist the settings needed to load the wallet back
         WalletManifest::new(&wallet_data, &keys).write(&wallet_dir)?;
+        database.flush_files()?;
 
         info!(logger, "New wallet completed");
         Ok(Self {
@@ -396,22 +408,6 @@ impl Wallet {
         master_fingerprint: &str,
         mnemonic: Option<String>,
     ) -> Result<Self, Error> {
-        Self::load_with_db(
-            data_dir,
-            master_fingerprint,
-            mnemonic,
-            DatabaseConfig::without_settings,
-        )
-    }
-
-    /// Load the wallet, whose database settings `db_config` gives from the database type recorded
-    /// in its manifest.
-    fn load_with_db(
-        data_dir: &str,
-        master_fingerprint: &str,
-        mnemonic: Option<String>,
-        db_config: impl FnOnce(DatabaseType) -> Result<DatabaseConfig, Error>,
-    ) -> Result<Self, Error> {
         let (wallet_dir, directory_lock) = lock_wallet_dir(data_dir, master_fingerprint, false)?;
         let manifest = WalletManifest::read(&wallet_dir)?;
         // a manifest reached via a renamed wallet directory would make `new` set up a second,
@@ -419,7 +415,7 @@ impl Wallet {
         if manifest.master_fingerprint != master_fingerprint {
             return Err(Error::FingerprintMismatch);
         }
-        let db_config = db_config(manifest.database_type)?;
+        let db_config = DatabaseConfig::without_settings(manifest.database_type)?;
         let (wallet_data, keys) = manifest.into_parts(data_dir.to_string(), mnemonic);
         let descriptors = keys.build_descriptors(&wallet_data.bitcoin_network)?;
         Self::new_locked(
@@ -457,8 +453,7 @@ impl Wallet {
         if wallet_data.max_allocations_per_utxo == 0 {
             return Err(Error::NoMaxAllocationsPerUtxo);
         }
-        let identity = WalletManifest::new(wallet_data, keys);
-        crate::database::postgres::create_store(config, &(&identity).into())
+        crate::database::postgres::create_store(config, &WalletManifest::new(wallet_data, keys))
     }
 
     /// Open the singlesig wallet described by `wallet_data` and `keys`, whose data is in the
@@ -495,16 +490,21 @@ impl Wallet {
         mnemonic: Option<String>,
         config: PostgresConfig,
     ) -> Result<Self, Error> {
-        Self::load_with_db(data_dir, master_fingerprint, mnemonic, |database_type| {
-            match database_type {
-                DatabaseType::Postgres => Ok(DatabaseConfig::Postgres(config)),
-                DatabaseType::Sqlite => Err(Error::WalletSettingMismatch {
-                    setting: s!("database_type"),
-                    expected: format!("{:?}", DatabaseType::Sqlite),
-                    provided: format!("{:?}", DatabaseType::Postgres),
-                }),
-            }
-        })
+        // a wallet created on SQLite is refused before reaching the database
+        let local_dir = Path::new(data_dir).join(master_fingerprint);
+        let on_sqlite = db_exists(&local_dir)
+            || (WalletManifest::exists(&local_dir)
+                && WalletManifest::read(&local_dir)?.database_type == DatabaseType::Sqlite);
+        if on_sqlite {
+            return Err(Error::WalletSettingMismatch {
+                setting: s!("database_type"),
+                expected: format!("{:?}", DatabaseType::Sqlite),
+                provided: format!("{:?}", DatabaseType::Postgres),
+            });
+        }
+        let manifest = crate::database::postgres::read_manifest(&config, master_fingerprint)?;
+        let (wallet_data, keys) = manifest.into_parts(data_dir.to_string(), mnemonic);
+        Self::new_with_db(wallet_data, keys, DatabaseConfig::Postgres(config))
     }
 
     #[cfg(feature = "postgres")]
@@ -606,6 +606,78 @@ impl Wallet {
         Ok(result)
     }
 
+    /// Return the operation with the given ID, which an application can store to link its own
+    /// records to it.
+    ///
+    /// Operations are deleted along with their transfer (see
+    /// [`delete_transfers`](Wallet::delete_transfers)) or when aborted (see
+    /// [`abort_pending_vanilla_tx`](Wallet::abort_pending_vanilla_tx)). An
+    /// [`Error::UnknownWalletOperation`] is returned if there's none.
+    ///
+    /// Only available if the wallet is stored in PostgreSQL.
+    #[cfg(feature = "postgres")]
+    pub fn get_wallet_operation(&self, operation_id: String) -> Result<WalletOperation, Error> {
+        info!(self.logger(), "Getting operation {operation_id}...");
+        let txn = self.database().begin_transaction()?;
+        let operation = self.get_db_operation(&txn, &operation_id)?.operation;
+        txn.commit()?;
+        info!(self.logger(), "Get operation completed");
+        Ok(operation)
+    }
+
+    /// List the operations of the wallet, oldest first.
+    ///
+    /// To find the ID of an operation just begun or completed, look for its
+    /// [`batch_transfer_idx`](WalletOperation::batch_transfer_idx) or
+    /// [`txid`](WalletOperation::txid).
+    ///
+    /// Only available if the wallet is stored in PostgreSQL.
+    #[cfg(feature = "postgres")]
+    pub fn list_wallet_operations(&self) -> Result<Vec<WalletOperation>, Error> {
+        info!(self.logger(), "Listing operations...");
+        self.require_operations()?;
+        let txn = self.database().begin_transaction()?;
+        let operations = txn.get_operations(None)?;
+        txn.commit()?;
+        info!(self.logger(), "List operations completed");
+        Ok(operations.into_iter().map(|o| o.operation).collect())
+    }
+
+    /// List the operations that the wallet was ending when it stopped, e.g. as its host or the
+    /// connection to the database was lost.
+    ///
+    /// They have to be checked after opening the wallet and before retrying a method that returned
+    /// an error, as calling it again would start another operation while the interrupted one may
+    /// have been broadcast. Complete them with `resume_wallet_operation`.
+    ///
+    /// Only available if the wallet is stored in PostgreSQL.
+    #[cfg(feature = "postgres")]
+    pub fn list_interrupted_operations(&self) -> Result<Vec<WalletOperation>, Error> {
+        let mut operations = self.list_wallet_operations()?;
+        operations.retain(|o| o.interrupted);
+        Ok(operations)
+    }
+
+    #[cfg(feature = "postgres")]
+    fn require_operations(&self) -> Result<(), Error> {
+        if !self.database().stores_files() {
+            return Err(Error::UnsupportedDatabaseOperation {
+                details: s!("operations are only recorded for wallets stored in PostgreSQL"),
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "postgres")]
+    fn get_db_operation(&self, txn: &DbTxn, operation_id: &str) -> Result<DbOperation, Error> {
+        self.require_operations()?;
+        txn.get_operations(Some(operation_id))?
+            .pop()
+            .ok_or_else(|| Error::UnknownWalletOperation {
+                operation_id: operation_id.to_string(),
+            })
+    }
+
     /// Abort a pending vanilla transaction, releasing the TXOs it reserved.
     ///
     /// Errors with [`Error::CannotAbortPendingVanillaTx`] if no pending vanilla transaction with
@@ -618,6 +690,11 @@ impl Wallet {
             .get_wallet_transaction_with_reserved_txos_by_txid(&txid)?
             .ok_or(Error::CannotAbortPendingVanillaTx)?;
         if reservations.is_empty() {
+            return Err(Error::CannotAbortPendingVanillaTx);
+        }
+        // interrupted while being broadcast: it may be on the network
+        #[cfg(feature = "postgres")]
+        if self.database().get_broadcast(&txid)? == OperationBroadcast::Attempted {
             return Err(Error::CannotAbortPendingVanillaTx);
         }
         txn.del_wallet_transaction(wt.idx)?; // relies on cascade to delete reserved txos
@@ -1204,6 +1281,184 @@ impl Wallet {
         Ok(())
     }
 
+    /// End an operation begun and signed in `txn`, committing it.
+    ///
+    /// If the database keeps track of the operations, the begun one is committed before ending it,
+    /// so that it's known about should the wallet stop once its TX has been broadcast. If ending it
+    /// fails it's then discarded, as rolling back would do, unless its TX may be on the network: it's
+    /// left as interrupted then (see [`Wallet::list_interrupted_operations`]).
+    fn end_begun<T>(
+        &mut self,
+        txn: DbTxn,
+        signed_psbt: &Psbt,
+        end: impl FnOnce(&mut Self, &DbTxn, &Psbt) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        #[cfg(feature = "postgres")]
+        let tracked = self.database().stores_files();
+        #[cfg(feature = "postgres")]
+        let txn = if tracked {
+            self.update_backup_info(&txn, false)?;
+            self.persist_and_commit(txn)?;
+            self.database().begin_transaction()?
+        } else {
+            txn
+        };
+        let res = end(self, &txn, signed_psbt).and_then(|res| {
+            self.update_backup_info(&txn, false)?;
+            Ok(res)
+        });
+        let res = match res {
+            Ok(res) => self.persist_and_commit(txn).map(|()| res),
+            Err(e) => {
+                drop(txn);
+                Err(e)
+            }
+        };
+        #[cfg(feature = "postgres")]
+        if tracked && res.is_err() {
+            let txid = signed_psbt.unsigned_tx.compute_txid().to_string();
+            if let Err(e) = self.discard_begun(&txid) {
+                warn!(
+                    self.logger(),
+                    "Cannot discard the operation of TX {txid}: {e}"
+                );
+            }
+        }
+        res
+    }
+
+    /// Discard the operation with the given TXID, begun but not ended, unless its TX may be on the
+    /// network.
+    #[cfg(feature = "postgres")]
+    fn discard_begun(&self, txid: &str) -> Result<(), Error> {
+        if !matches!(
+            self.database().get_broadcast(txid)?,
+            OperationBroadcast::NotAttempted | OperationBroadcast::Rejected
+        ) {
+            warn!(
+                self.logger(),
+                "Interrupted while broadcasting TX {txid}: its operation has to be resumed"
+            );
+            return Ok(());
+        }
+        let txn = self.database().begin_transaction()?;
+        if let Some((wallet_transaction, _)) =
+            txn.get_wallet_transaction_with_reserved_txos_by_txid(txid)?
+        {
+            txn.del_wallet_transaction(wallet_transaction.idx)?;
+        }
+        if let Some(batch_transfer) = txn
+            .get_batch_transfers_by_txid(txid)?
+            .into_iter()
+            .find(|b| !b.incoming && b.status == TransferStatus::Initiated)
+        {
+            let db_data = txn.get_db_data(true)?;
+            self.delete_batch_transfer(
+                &txn,
+                &batch_transfer,
+                &batch_transfer.get_asset_transfers(&db_data.asset_transfers),
+                &db_data.colorings,
+                &db_data.txos,
+            )?;
+        }
+        self.update_backup_info(&txn, false)?;
+        txn.commit()
+    }
+
+    /// Resume an operation that the wallet was ending when it stopped (see
+    /// [`WalletOperation::interrupted`]), completing it with the transaction signed at the time.
+    ///
+    /// A transaction already on the network is not broadcast again.
+    ///
+    /// On-chain swaps and the operations prepared from an external PSBT are completed with their
+    /// own methods instead: [`Error::WrongOperation`] is returned for these.
+    ///
+    /// Returns the operation as it is once resumed. One that wasn't interrupted is returned as it
+    /// is, with nothing done.
+    #[cfg(feature = "postgres")]
+    pub fn resume_wallet_operation(
+        &mut self,
+        online: Online,
+        operation_id: String,
+    ) -> Result<WalletOperation, Error> {
+        info!(self.logger(), "Resuming operation {operation_id}...");
+        self.check_online(online)?;
+        let txn = self.database().begin_transaction()?;
+        let DbOperation {
+            operation,
+            signed_tx,
+        } = self.get_db_operation(&txn, &operation_id)?;
+        if !operation.interrupted {
+            return Ok(operation);
+        }
+        let txid = operation.txid.clone().ok_or_else(|| Error::Internal {
+            details: s!("an interrupted operation has a TXID"),
+        })?;
+        let transfer_dir = self.get_transfer_dir(&txid);
+        let is_transfer = operation.batch_transfer_idx.is_some();
+        let (Some(psbt), true) = (
+            &operation.psbt,
+            !is_transfer || transfer_dir.join(TRANSFER_DATA_FILE).exists(),
+        ) else {
+            return Err(Error::WrongOperation { txid });
+        };
+        let tx: BdkTransaction =
+            match signed_tx {
+                Some(bytes) => bdk_wallet::bitcoin::consensus::encode::deserialize(&bytes)
+                    .map_err(|e| Error::Database {
+                        details: format!("invalid TX in the database: {e}"),
+                    })?,
+                None => self.get_signed_tx(&transfer_dir)?,
+            };
+        let mut psbt = Psbt::from_str(psbt)?;
+        if tx.compute_txid() != psbt.unsigned_tx.compute_txid() {
+            return Err(Error::Inconsistency {
+                details: format!("the signed TX of operation {operation_id} is another one"),
+            });
+        }
+        for (input, tx_input) in psbt.inputs.iter_mut().zip(&tx.input) {
+            input.final_script_witness =
+                (!tx_input.witness.is_empty()).then(|| tx_input.witness.clone());
+            input.final_script_sig =
+                (!tx_input.script_sig.is_empty()).then(|| tx_input.script_sig.clone());
+        }
+
+        match operation.vanilla_type {
+            Some(WalletTransactionType::CreateUtxos) => {
+                self.create_utxos_end_impl(&txn, &psbt)?;
+            }
+            Some(WalletTransactionType::Drain) => {
+                self.drain_to_end_impl(&txn, &psbt)?;
+            }
+            Some(WalletTransactionType::SendBtc) => {
+                self.send_btc_end_impl(&txn, &psbt)?;
+            }
+            None => {
+                let (_, _, info, _) = self.get_transfer_end_data(&psbt)?;
+                if info.is_operation(&TypeOfTransition::Transfer) {
+                    self.send_end_impl(&txn, &psbt)?;
+                } else if info.is_operation(&TypeOfTransition::Inflate) {
+                    self.inflate_end_impl(&txn, &psbt)?;
+                } else if info.is_operation(&TypeOfTransition::Burn) {
+                    self.burn_end_impl(&txn, &psbt)?;
+                } else if info.is_operation(&TypeOfTransition::Link) {
+                    self.link_end_impl(&txn, &psbt)?;
+                } else if info.is_operation(&TypeOfTransition::Mint) {
+                    self.mint_end_impl(&txn, &psbt)?;
+                } else {
+                    return Err(Error::WrongOperation { txid });
+                }
+            }
+        }
+        self.update_backup_info(&txn, false)?;
+        self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
+
+        let operation = self.get_wallet_operation(operation_id)?;
+        info!(self.logger(), "Resume operation completed");
+        Ok(operation)
+    }
+
     /// Create new UTXOs.
     ///
     /// This calls [`create_utxos_begin`](Wallet::create_utxos_begin), signs the resulting PSBT and
@@ -1226,9 +1481,9 @@ impl Wallet {
         let mut psbt =
             self.create_utxos_begin_impl(&txn, up_to, num, size, fee_rate, skip_sync, false, &[])?;
         self.sign_psbt_impl(&mut psbt, None)?;
-        let res = self.create_utxos_end_impl(&txn, &psbt)?;
-        self.update_backup_info(&txn, false)?;
-        self.persist_and_commit(txn)?;
+        let res = self.end_begun(txn, &psbt, |wallet, txn, psbt| {
+            wallet.create_utxos_end_impl(txn, psbt)
+        })?;
         self.trigger_auto_backup();
         info!(self.logger(), "Create UTXOs completed");
         Ok(res)
@@ -1369,9 +1624,9 @@ impl Wallet {
         let txn = self.database().begin_transaction()?;
         let mut psbt = self.drain_to_begin_impl(&txn, address, fee_rate, false)?;
         self.sign_psbt_impl(&mut psbt, None)?;
-        let tx = self.drain_to_end_impl(&txn, &psbt)?;
-        self.update_backup_info(&txn, false)?;
-        self.persist_and_commit(txn)?;
+        let tx = self.end_begun(txn, &psbt, |wallet, txn, psbt| {
+            wallet.drain_to_end_impl(txn, psbt)
+        })?;
         self.trigger_auto_backup();
         info!(self.logger(), "Drain completed");
         Ok(tx.compute_txid().to_string())
@@ -1470,9 +1725,9 @@ impl Wallet {
             &[],
         )?;
         self.sign_psbt_impl(&mut begin_op_data.psbt, None)?;
-        let res = self.send_end_impl(&txn, &begin_op_data.psbt)?;
-        self.update_backup_info(&txn, false)?;
-        self.persist_and_commit(txn)?;
+        let res = self.end_begun(txn, &begin_op_data.psbt, |wallet, txn, psbt| {
+            wallet.send_end_impl(txn, psbt)
+        })?;
         self.trigger_auto_backup();
         info!(self.logger(), "Send completed");
         Ok(res)
@@ -1795,9 +2050,9 @@ impl Wallet {
             &[],
         )?;
         self.sign_psbt_impl(&mut psbt, None)?;
-        let res = self.send_btc_end_impl(&txn, &psbt)?;
-        self.update_backup_info(&txn, false)?;
-        self.persist_and_commit(txn)?;
+        let res = self.end_begun(txn, &psbt, |wallet, txn, psbt| {
+            wallet.send_btc_end_impl(txn, psbt)
+        })?;
         self.trigger_auto_backup();
         info!(self.logger(), "Send BTC completed");
         Ok(res)
@@ -1937,9 +2192,9 @@ impl Wallet {
             false,
         )?;
         self.sign_psbt_impl(&mut begin_op_data.psbt, None)?;
-        let res = self.inflate_end_impl(&txn, &begin_op_data.psbt)?;
-        self.update_backup_info(&txn, false)?;
-        self.persist_and_commit(txn)?;
+        let res = self.end_begun(txn, &begin_op_data.psbt, |wallet, txn, psbt| {
+            wallet.inflate_end_impl(txn, psbt)
+        })?;
         self.trigger_auto_backup();
         info!(self.logger(), "Inflate completed");
         Ok(res)
@@ -2066,9 +2321,9 @@ impl Wallet {
             false,
         )?;
         self.sign_psbt_impl(&mut begin_op_data.psbt, None)?;
-        let res = self.burn_end_impl(&txn, &begin_op_data.psbt)?;
-        self.update_backup_info(&txn, false)?;
-        self.persist_and_commit(txn)?;
+        let res = self.end_begun(txn, &begin_op_data.psbt, |wallet, txn, psbt| {
+            wallet.burn_end_impl(txn, psbt)
+        })?;
         self.trigger_auto_backup();
         info!(self.logger(), "Burn completed");
         Ok(res)
@@ -2957,11 +3212,7 @@ impl Wallet {
                     return Err(e);
                 }
                 // rejected and unknown to the indexer: the swap can still be cancelled
-                let _ = fs::remove_file(swap_state_path(
-                    self.wallet_dir(),
-                    &offer.swap_id,
-                    SWAP_BROADCAST_FILE,
-                ));
+                self.swap_remove_state(&offer.swap_id, SWAP_BROADCAST_FILE);
                 return Err(e);
             }
             Err(e) => return Err(e),
@@ -3092,7 +3343,7 @@ impl Wallet {
                 // invalidated and archived already
                 return Ok(invalidation.txid);
             }
-            fs::rename(&cancelled_dir, &swap_dir)?;
+            files::rename_dir(&cancelled_dir, &swap_dir)?;
         }
         let res = self.invalidate_swap_impl(online, &swap_id, fee_rate);
         // nothing is in flight: put a reopened swap back where it was
@@ -3103,7 +3354,8 @@ impl Wallet {
                 .iter()
                 .any(|marker| swap_dir.join(marker).exists())
         {
-            fs::rename(&swap_dir, &cancelled_dir)?;
+            files::rename_dir(&swap_dir, &cancelled_dir)?;
+            self.database().flush_files()?;
         }
         let txid = res?;
         self.trigger_auto_backup();
@@ -3222,11 +3474,7 @@ impl Wallet {
             ) => {
                 // rejected and unknown to the indexer: nothing is being invalidated
                 drop(txn);
-                let _ = fs::remove_file(swap_state_path(
-                    self.wallet_dir(),
-                    swap_id,
-                    SWAP_INVALIDATION_FILE,
-                ));
+                self.swap_remove_state(swap_id, SWAP_INVALIDATION_FILE);
                 // the swap transaction most likely got there first
                 if self
                     .indexer()
@@ -3434,6 +3682,18 @@ impl Wallet {
         self.persist_and_commit(txn)
     }
 
+    /// Remove a state file of a swap (best-effort).
+    fn swap_remove_state(&self, swap_id: &str, file_name: &str) {
+        let path = swap_state_path(self.wallet_dir(), swap_id, file_name);
+        let _ = files::remove_file(&path);
+        if let Err(e) = self.database().flush_files() {
+            warn!(
+                self.logger(),
+                "Cannot save the removal of {file_name} of swap {swap_id}: {e}"
+            );
+        }
+    }
+
     /// Commit a swap step's `txn`, recording the RGB leg it prepared, if any, as
     /// `SWAP_OUTGOING_FILE`.
     ///
@@ -3450,15 +3710,11 @@ impl Wallet {
     ) -> Result<(), Error> {
         self.update_backup_info(&txn, false)?;
         if let Some(outgoing) = outgoing {
-            swap_save_state(self.wallet_dir(), swap_id, SWAP_OUTGOING_FILE, outgoing)?;
+            swap_write_state(self.wallet_dir(), swap_id, SWAP_OUTGOING_FILE, outgoing)?;
         }
         if let Err(e) = self.persist_and_commit(txn) {
             if outgoing.is_some() {
-                let _ = fs::remove_file(swap_state_path(
-                    self.wallet_dir(),
-                    swap_id,
-                    SWAP_OUTGOING_FILE,
-                ));
+                self.swap_remove_state(swap_id, SWAP_OUTGOING_FILE);
             }
             return Err(e);
         }
@@ -3554,8 +3810,11 @@ impl Wallet {
             }
         }
         let swap_dir = swap_consignment_dir(self.wallet_dir(), swap_id);
-        fs::rename(&swap_dir, swap_dir.with_extension(SWAP_CANCELLED_EXTENSION))?;
-        Ok(())
+        files::rename_dir(
+            &swap_dir,
+            &swap_dir.with_extension(SWAP_CANCELLED_EXTENSION),
+        )?;
+        self.database().flush_files()
     }
 
     /// Settle the race between a swap being invalidated and the swap transaction.
@@ -3570,7 +3829,7 @@ impl Wallet {
             .any(|marker| swap_dir.join(marker).exists())
         {
             // interrupted while recording the swap transaction
-            let _ = fs::remove_file(swap_dir.join(SWAP_INVALIDATION_FILE));
+            self.swap_remove_state(swap_id, SWAP_INVALIDATION_FILE);
             return Ok(SwapInvalidationOutcome::Settled);
         }
         let invalidation: SwapInvalidationState =
@@ -3614,11 +3873,7 @@ impl Wallet {
         if !swap_state_path(self.wallet_dir(), swap_id, SWAP_BROADCAST_FILE).exists() {
             swap_save_state(self.wallet_dir(), swap_id, SWAP_BROADCAST_FILE, &txid)?;
         }
-        let _ = fs::remove_file(swap_state_path(
-            self.wallet_dir(),
-            swap_id,
-            SWAP_INVALIDATION_FILE,
-        ));
+        self.swap_remove_state(swap_id, SWAP_INVALIDATION_FILE);
         self.swap_apply_outgoing(online, swap_id, txid)
     }
 
@@ -3795,9 +4050,9 @@ impl Wallet {
             false,
         )?;
         self.sign_psbt_impl(&mut begin_op_data.psbt, None)?;
-        let res = self.link_end_impl(&txn, &begin_op_data.psbt)?;
-        self.update_backup_info(&txn, false)?;
-        self.persist_and_commit(txn)?;
+        let res = self.end_begun(txn, &begin_op_data.psbt, |wallet, txn, psbt| {
+            wallet.link_end_impl(txn, psbt)
+        })?;
         info!(self.logger(), "Link completed");
         Ok(res)
     }

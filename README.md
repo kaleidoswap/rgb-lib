@@ -82,15 +82,31 @@ Such a wallet has the `Postgres` database type and takes its connection settings
 (`PostgresConfig`) at runtime: they're never written to the wallet directory or
 manifest. The database must be initialized explicitly, once, with
 `Wallet::create_postgres_store`, which records the wallet's identity (network,
-master fingerprint and account xpubs); `Wallet::new_postgres` and
-`Wallet::load_postgres` then refuse a database that holds no wallet or another
-one. A wallet never changes database type silently: a wallet created on SQLite
-doesn't open on PostgreSQL, and vice versa.
+master fingerprint and account xpubs) and its manifest; `Wallet::new_postgres`
+and `Wallet::load_postgres` then refuse a database that holds no wallet or
+another one. A wallet never changes database type silently: a wallet created on
+SQLite doesn't open on PostgreSQL, and vice versa.
 
-This is a work in progress: files such as consignments and PSBTs are still kept
-in the wallet directory, which is needed along with the database to recover a
-wallet, and the file and VSS backups are refused for these wallets. Nothing
-prevents two hosts from opening the same wallet yet, which must be avoided.
+The database also holds the files of the wallet, such as consignments and PSBTs,
+saved in the same transaction as the changes they belong to. The wallet
+directory is a local copy of them: opening the wallet makes it match the
+database, so an empty directory will do. Local files that aren't the ones in the
+database are moved to `superseded_files`, inside the wallet directory. A wallet
+uses up to two connections.
+
+Each transfer and vanilla transaction of such a wallet is an operation, with an
+ID that never changes, which applications can store and look up with
+`Wallet::get_wallet_operation`. An operation is saved before its transaction is
+broadcast. If the wallet stops before saving the outcome, or a method returns an
+error leaving the outcome unknown, `Wallet::list_interrupted_operations` returns
+the operation and `Wallet::resume_wallet_operation` completes it, without
+broadcasting again a transaction the indexer already knows. Check for
+interrupted operations before retrying a failed call: calling e.g.
+`Wallet::send` again starts another operation, which could pay twice.
+
+This is a work in progress: the file and VSS backups are refused for these
+wallets, and nothing prevents two hosts from opening the same wallet yet, which
+must be avoided.
 
 PostgreSQL 16 or later is expected.
 
