@@ -63,6 +63,7 @@ const COLOR_PREPARE_FILE: &str = "color_prepare";
 fn persist_stash_consumed_marker(path: &Path) -> Result<(), Error> {
     let file = fs::File::create(path)?;
     file.sync_all()?;
+    files::changed(path);
     fsync_parent_dir(path)
 }
 
@@ -91,6 +92,7 @@ fn persist_durable_replace(path: &Path, contents: impl AsRef<[u8]>) -> Result<()
         file.sync_all()?;
     }
     fs::rename(&tmp, path)?;
+    files::changed(path);
     fsync_parent_dir(path)
 }
 
@@ -2011,8 +2013,9 @@ impl Wallet {
         updated.status = ActiveValue::Set(TransferStatus::WaitingConfirmations);
         txn.update_batch_transfer(&mut updated)?;
         self.update_backup_info(&txn, false)?;
+        txn.remove_file_on_commit(&stash_marker);
         txn.commit()?;
-        let _ = fs::remove_file(&stash_marker);
+        let _ = files::remove_file(&stash_marker);
         self.trigger_auto_backup();
         info!(self.logger(), "Consume transfer fascia completed");
         Ok(())
@@ -2052,6 +2055,9 @@ impl Wallet {
         // the markers record a consume that is durable only once the caller's transaction
         // commits: write them after the commit, never before
         let markers: Vec<PathBuf> = markers.iter().map(|m| m.to_path_buf()).collect();
+        for marker in &markers {
+            txn.save_file_on_commit(marker, b"");
+        }
         txn.on_commit(move || {
             for marker in &markers {
                 let _ = persist_stash_consumed_marker(marker);
@@ -2296,6 +2302,8 @@ impl Wallet {
             ..Default::default()
         };
         let batch_transfer_idx = txn.set_batch_transfer(batch_transfer)?;
+        #[cfg(feature = "postgres")]
+        txn.set_operation_psbt(OperationRecord::BatchTransfer(batch_transfer_idx), psbt)?;
 
         for (contract_id, by_outpoint) in spent {
             let asset_id = contract_id.to_string();
@@ -2715,7 +2723,29 @@ impl Wallet {
         Ok(meta)
     }
 
+    /// Write the meta of an operation, without waiting for a transaction to commit.
     fn psbt_op_write_meta(&self, operation_id: &str, meta: &PsbtOpMeta) -> Result<(), Error> {
+        self.psbt_op_write_uncommitted_meta(operation_id, meta)?;
+        self.database().flush_files()
+    }
+
+    /// Have `txn` commit the meta of an operation, if the database is where the files are kept.
+    /// It's to be written with [`Self::psbt_op_write_meta`] once it has.
+    fn psbt_op_save_meta_on_commit(&self, txn: &DbTxn, meta: &PsbtOpMeta) -> Result<(), Error> {
+        let path = self
+            .psbt_op_dir(&meta.operation_id)?
+            .join(PSBT_OP_META_FILE);
+        let raw = serde_json::to_string_pretty(meta).map_err(InternalError::from)?;
+        txn.save_file_on_commit(&path, raw.as_bytes());
+        Ok(())
+    }
+
+    /// Write the meta of an operation, to be saved with the transaction in progress.
+    fn psbt_op_write_uncommitted_meta(
+        &self,
+        operation_id: &str,
+        meta: &PsbtOpMeta,
+    ) -> Result<(), Error> {
         Self::validate_psbt_op_id(operation_id)?;
         if meta.operation_id != operation_id {
             return Err(Error::Internal {
@@ -3094,7 +3124,7 @@ impl Wallet {
                 None,
             ),
         };
-        self.psbt_op_write_meta(&operation_id, &meta)?;
+        self.psbt_op_write_uncommitted_meta(&operation_id, &meta)?;
 
         let batch_transfer_idx = match self.persist_color_prepare_batch(
             &txn,
@@ -3111,11 +3141,19 @@ impl Wallet {
         ) {
             Ok(idx) => idx,
             Err(e) => {
-                let _ = fs::remove_dir_all(&op_dir);
+                let _ = files::remove_dir_all(&op_dir);
                 return Err(e);
             }
         };
         drop(runtime);
+        #[cfg(feature = "postgres")]
+        txn.set_operation_id(
+            OperationRecord::BatchTransfer(batch_transfer_idx),
+            &operation_id,
+        )?;
+        let mut bound_meta = meta.clone();
+        Self::psbt_op_set_batch_identity(&mut bound_meta, batch_transfer_idx)?;
+        self.psbt_op_save_meta_on_commit(&txn, &bound_meta)?;
         txn.commit()?;
 
         self.psbt_op_bind_batch_identity(&operation_id, &mut meta, batch_transfer_idx)?;
@@ -3206,10 +3244,11 @@ impl Wallet {
                     meta.status = PsbtOperationStatus::Applied;
                     meta.batch_transfer_idx = Some(batch_transfer_idx);
                     self.psbt_op_write_meta(operation_id, &meta)?;
-                    let _ = fs::remove_file(&stash_marker);
-                    let _ = fs::remove_file(
-                        self.get_transfer_dir(&meta.txid).join(STASH_CONSUMED_FILE),
+                    let _ = files::remove_file(&stash_marker);
+                    let _ = files::remove_file(
+                        &self.get_transfer_dir(&meta.txid).join(STASH_CONSUMED_FILE),
                     );
+                    self.database().flush_files()?;
                     self.trigger_auto_backup();
                     info!(
                         self.logger(),
@@ -3280,13 +3319,17 @@ impl Wallet {
         self.update_db_colored_txos_from_bdk(&txn, false, &pending_witness_scripts)?;
         self.mark_psbt_inputs_spent(&txn, &psbt)?;
         self.update_backup_info(&txn, false)?;
-        txn.commit()?;
-
         meta.status = PsbtOperationStatus::Applied;
         meta.batch_transfer_idx = Some(batch_transfer_idx);
+        let transfer_marker = self.get_transfer_dir(&meta.txid).join(STASH_CONSUMED_FILE);
+        self.psbt_op_save_meta_on_commit(&txn, &meta)?;
+        txn.remove_file_on_commit(&stash_marker);
+        txn.remove_file_on_commit(&transfer_marker);
+        txn.commit()?;
+
         self.psbt_op_write_meta(operation_id, &meta)?;
-        let _ = fs::remove_file(&stash_marker);
-        let _ = fs::remove_file(self.get_transfer_dir(&meta.txid).join(STASH_CONSUMED_FILE));
+        let _ = files::remove_file(&stash_marker);
+        let _ = files::remove_file(&transfer_marker);
         self.trigger_auto_backup();
         info!(self.logger(), "HTLC apply completed");
         Ok(())

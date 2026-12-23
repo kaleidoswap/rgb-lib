@@ -225,7 +225,11 @@ impl DbTxn {
             if let Some(contract_id) = contract_id {
                 query = query.filter(rgb_assignment::Column::ContractId.eq(contract_id.to_vec()));
             }
-            explicit.extend(block_on(query.all(self.inner()))?);
+            explicit.extend(block_on(
+                query
+                    .order_by_asc(rgb_assignment::Column::Idx)
+                    .all(self.inner()),
+            )?);
 
             let mut query = RgbAssignment::find()
                 .select_only()
@@ -261,7 +265,12 @@ impl DbTxn {
                     )
                     .filter(rgb_witness_ord::Column::Status.ne(ORD_ARCHIVED));
             }
-            on_witness.extend(block_on(query.all(self.inner()))?);
+            on_witness.extend(block_on(
+                query
+                    .order_by_asc(rgb_assignment::Column::Idx)
+                    .order_by_asc(rgb_bundle_witness::Column::Idx)
+                    .all(self.inner()),
+            )?);
         }
         let mut out = self.visible_assignments(explicit, visibility)?;
         out.extend(self.assignments_of_valid_ops(on_witness, visibility)?);
@@ -415,7 +424,12 @@ impl RgbStore for &DbTxn {
 
     fn schemata(&self) -> impl Iterator<Item = Result<Schema, Error>> + '_ {
         collect_decoded(
-            block_on(RgbSchema::find().all(self.inner())).map_err(Error::from),
+            block_on(
+                RgbSchema::find()
+                    .order_by_asc(rgb_schema::Column::Idx)
+                    .all(self.inner()),
+            )
+            .map_err(Error::from),
             |m| dec(&m.schema_blob),
         )
     }
@@ -545,7 +559,12 @@ impl RgbStore for &DbTxn {
 
     fn geneses(&self) -> impl Iterator<Item = Result<Genesis, Error>> + '_ {
         collect_decoded(
-            block_on(RgbGenesis::find().all(self.inner())).map_err(Error::from),
+            block_on(
+                RgbGenesis::find()
+                    .order_by_asc(rgb_genesis::Column::Idx)
+                    .all(self.inner()),
+            )
+            .map_err(Error::from),
             |m| dec(&m.genesis_blob),
         )
     }
@@ -709,6 +728,7 @@ impl RgbStore for &DbTxn {
             RgbGlobalState::find()
                 .filter(rgb_global_state::Column::ContractId.eq(enc(&contract_id)?))
                 .filter(rgb_global_state::Column::TypeId.eq(type_id.into_inner()))
+                .order_by_asc(rgb_global_state::Column::Idx)
                 .all(self.inner()),
         )?;
         let valid_bundles = match visibility {
@@ -786,7 +806,11 @@ impl RgbStore for &DbTxn {
                 if let Some(type_id) = filter.type_id {
                     query = query.filter(rgb_assignment::Column::TypeId.eq(type_id.into_inner()));
                 }
-                let rows = block_on(query.all(self.inner()))?;
+                let rows = block_on(
+                    query
+                        .order_by_asc(rgb_assignment::Column::Idx)
+                        .all(self.inner()),
+                )?;
                 self.visible_assignments(rows, filter.visibility)?
             }
             Some(outpoints) if outpoints.is_empty() => return Ok(vec![]),
@@ -1859,24 +1883,16 @@ mod legacy {
 mod tests {
     use super::*;
 
-    use crate::wallet::core::RGB_LIB_DB_NAME;
+    use crate::database::test::store::{TestStore, backend_tests};
 
-    fn test_db() -> (RgbLibDatabase, TempDir) {
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join(RGB_LIB_DB_NAME);
-        let connection_string = format!("sqlite:{}?mode=rwc", db_path.display());
-        let connection = block_on(Database::connect(connection_string)).unwrap();
-        block_on(Migrator::up(&connection, None)).unwrap();
-        (RgbLibDatabase::new(connection), dir)
-    }
+    backend_tests!(witness_seal_lands_on_every_witness,);
 
     // A seal on the witness transaction is stored once and lands on every witness of its bundle:
     // a whole read returns it as defined, a read at an outpoint returns it resolved to that
     // outpoint, and archiving one witness removes only that witness's outpoint. Two assignments
     // on the same output of one bundle are both found.
-    #[test]
-    fn witness_seal_lands_on_every_witness() {
-        let (db, _dir) = test_db();
+    fn witness_seal_lands_on_every_witness(store: TestStore) {
+        let db = store.open();
         let txn = db.begin_transaction().unwrap();
         let mut store: &DbTxn = &txn;
 

@@ -2,6 +2,7 @@
 
 use sea_orm::entity::prelude::*;
 
+use crate::database::columns::impl_model;
 use crate::database::enums::AssetSchema;
 use crate::no_wallet::{RgbBridgeLocationInfo, RgbRejectListInfo};
 
@@ -14,7 +15,7 @@ impl EntityName for Entity {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, DeriveModel, DeriveActiveModel, Eq)]
+#[derive(Clone, Debug, PartialEq, DeriveActiveModel, Eq)]
 pub struct Model {
     pub idx: i32,
     pub media_idx: Option<i32>,
@@ -34,6 +35,26 @@ pub struct Model {
     pub linked_from_contract: Option<String>,
     pub linked_to_contract: Option<String>,
 }
+
+impl_model!(
+    idx => Idx,
+    media_idx => MediaIdx,
+    id => Id,
+    schema => Schema,
+    added_at => AddedAt,
+    details => Details,
+    initial_supply => InitialSupply,
+    name => Name,
+    precision => Precision,
+    ticker => Ticker,
+    timestamp => Timestamp,
+    max_supply => MaxSupply,
+    known_circulating_supply => KnownCirculatingSupply,
+    bridge_location => BridgeLocation,
+    reject_list => RejectList,
+    linked_from_contract => LinkedFromContract,
+    linked_to_contract => LinkedToContract,
+);
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveColumn)]
 pub enum Column {

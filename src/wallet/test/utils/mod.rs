@@ -4,6 +4,7 @@ use super::*;
 pub(super) mod anvil;
 #[macro_use]
 pub(super) mod api;
+pub(super) mod backend;
 #[cfg(feature = "_online")]
 pub(super) mod chain;
 pub(crate) mod helpers;

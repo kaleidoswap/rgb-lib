@@ -133,6 +133,7 @@ fn success() {
         .unwrap()
         .save_file(&consignment_path)
         .unwrap();
+    files::changed(&consignment_path);
 
     // the invoice must be reserved on the proxy before a consignment can be posted
     let recipient_pk = hex::encode(gen_ed25519().verifying_key().to_bytes());
@@ -731,6 +732,7 @@ fn color_psbt_and_save_consignment(
     std::fs::create_dir_all(&transfers_dir).unwrap();
     let consignment_path = transfers_dir.join(CONSIGNMENT_FILE.as_str());
     transfers[0].save_file(&consignment_path).unwrap();
+    files::changed(&consignment_path);
     (consignment_path, txid, vout)
 }
 
@@ -1329,6 +1331,7 @@ fn color_psbt_and_prepare_consume_round_trip() {
     std::fs::create_dir_all(&consignment_dir).unwrap();
     let consignment_path = consignment_dir.join(CONSIGNMENT_FILE.as_str());
     loaded.save_file(&consignment_path).unwrap();
+    files::changed(&consignment_path);
     let (_, assignments, _) = recv_party
         .wallet
         .accept_transfer_consignment(
@@ -2313,6 +2316,7 @@ fn consume_transfer_fascia_rejects_missing_unsigned_psbt() {
     let transfer_dir = party_send.wallet.get_transfer_dir(&txid);
     let psbt_path = transfer_dir.join("unsigned.psbt");
     std::fs::write(&psbt_path, b"not-a-psbt").unwrap();
+    files::changed(&psbt_path);
     assert!(matches!(
         party_send
             .wallet
@@ -4311,6 +4315,7 @@ fn psbt_op_rejects_path_traversal_operation_id_and_tampered_meta() {
     let wallet_dir = party_send.wallet.get_wallet_dir();
     let sentinel = wallet_dir.join("sentinel_outside_psbt_ops.txt");
     std::fs::write(&sentinel, b"untouched").unwrap();
+    files::changed(&sentinel);
 
     let online = party_send.party_online();
     for bad_id in [
@@ -4391,6 +4396,7 @@ fn psbt_op_rejects_path_traversal_operation_id_and_tampered_meta() {
         serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
     meta["schema_version"] = serde_json::json!(99);
     std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+    files::changed(&meta_path);
     assert!(matches!(
         party_send.wallet.psbt_op_reconcile(&operation_id),
         Err(Error::Inconsistency { details })
@@ -4400,6 +4406,7 @@ fn psbt_op_rejects_path_traversal_operation_id_and_tampered_meta() {
     meta["schema_version"] = serde_json::json!(1);
     meta["operation_id"] = serde_json::json!("../../sentinel_outside_psbt_ops.txt");
     std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+    files::changed(&meta_path);
 
     assert!(matches!(
         party_send
@@ -4484,6 +4491,7 @@ fn psbt_op_scan_fails_closed_on_corrupt_meta() {
 
     let extra_meta = unpublished.join("meta.json");
     std::fs::write(&extra_meta, b"{\"schema_version\":1,").unwrap();
+    files::changed(&extra_meta);
     let truncated = party_send.wallet.psbt_op_by_txid(&txid);
     assert!(
         matches!(
@@ -6364,6 +6372,7 @@ fn received_consignment_from_base64_success() {
         .unwrap()
         .save_file(&consignment_path)
         .unwrap();
+    files::changed(&consignment_path);
     let consignment = general_purpose::STANDARD.encode(std::fs::read(&consignment_path).unwrap());
 
     let ReceivedConsignment {
@@ -6877,6 +6886,7 @@ fn setup_accept_pin_fixture(
         .unwrap()
         .save_file(&consignment_path)
         .unwrap();
+    files::changed(&consignment_path);
     let consignment = general_purpose::STANDARD.encode(std::fs::read(&consignment_path).unwrap());
 
     let signed_psbt = party_send.wallet.sign_psbt(psbt.to_string(), None).unwrap();
@@ -7080,7 +7090,7 @@ fn import_asset_contract_refuses_a_second_instance() {
     // the directory lock keeps a second instance from importing concurrently on the same
     // wallet, so the imports of the only instance there can be run one after the other
     assert!(matches!(
-        Wallet::new(wallet_data.clone(), keys.clone()),
+        open_wallet(wallet_data.clone(), keys.clone()),
         Err(Error::WalletAlreadyOpen { .. })
     ));
     let first = recipient
@@ -7094,7 +7104,7 @@ fn import_asset_contract_refuses_a_second_instance() {
     assert_eq!(second.asset_id, asset.asset_id);
     assert!(!first.already_imported);
     assert!(second.already_imported);
-    let wallet = Wallet::new(wallet_data, keys).unwrap();
+    let wallet = open_wallet(wallet_data, keys).unwrap();
     assert_eq!(
         wallet.get_asset_balance(asset.asset_id).unwrap(),
         Balance::default()

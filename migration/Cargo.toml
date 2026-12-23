@@ -27,7 +27,9 @@ sea-orm-migration = { version = "2.0.4", default-features = false, features = [
 [features]
 default = ["cli"]
 # migration CLI, run by sea-orm-cli on a postgres DB to generate entities
-cli = ["sea-orm-migration/cli", "sea-orm-migration/sqlx-postgres", "tokio/rt-multi-thread"]
+cli = ["sea-orm-migration/cli", "postgres", "tokio/rt-multi-thread"]
+# run the migrations on a PostgreSQL DB
+postgres = ["sea-orm-migration/sqlx-postgres"]
 
 [[bin]]
 name = "rgb-lib-migration"

@@ -189,6 +189,7 @@ pub trait WalletBackup: WalletCore {
         password: &str,
         scrypt_params: Option<ScryptParams>,
     ) -> Result<(), Error> {
+        self.database().ensure_not_postgres("the file backup")?;
         let txn = self.database().begin_transaction()?;
         let prev_backup_info = self.update_backup_info(&txn, true)?;
         txn.commit()?;
@@ -227,6 +228,8 @@ pub trait WalletBackup: WalletCore {
     /// Zip the wallet data for a backup at `backup_path`. The snapshot is stamped before zipping,
     /// so any later change counts as not backed up.
     fn backup_snapshot_raw(&self, backup_path: &str) -> Result<BackupSnapshot, Error> {
+        // the wallet directory doesn't hold the data of a wallet stored in PostgreSQL
+        self.database().ensure_not_postgres("the file backup")?;
         let backup_file = PathBuf::from(&backup_path);
         if backup_file.exists() {
             Err(Error::FileAlreadyExists {
@@ -324,6 +327,7 @@ pub trait WalletBackup: WalletCore {
     /// VSS server after operations like send, receive, issue, etc.
     #[cfg(feature = "vss")]
     fn configure_vss_backup(&mut self, config: super::vss::VssBackupConfig) -> Result<(), Error> {
+        self.database().ensure_not_postgres("the VSS backup")?;
         if !config.encryption_enabled {
             return Err(Error::VssEncryptionRequired);
         }
@@ -1061,6 +1065,8 @@ pub(crate) fn snapshot_wallet_dir(
     database: &RgbLibDatabase,
     logger: &Logger,
 ) -> Result<(Vec<u8>, i128), Error> {
+    // the snapshot copies the wallet directory and the SQLite DB
+    database.ensure_not_postgres("the VSS backup")?;
     let state_guard = database.state_guard();
     // A reentrant caller must finish persisting its runtime before capture.
     // Other threads cannot hold the runtime while we own the state gate.
