@@ -30,8 +30,8 @@ jobs:
     env:
       IOS_DEPLOYMENT_TARGET: "16.0"
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with:
           toolchain: 1.98.0
           target: aarch64-apple-ios,aarch64-apple-ios-sim
@@ -65,7 +65,7 @@ jobs:
           (cd out && zip -q -9 -r ../dist/rgb_libFFI.xcframework.zip rgb_libFFI.xcframework)
           cp out/RgbLib.swift dist/
           ls -l dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ios
           path: dist
@@ -75,15 +75,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with:
           toolchain: 1.98.0
           target: aarch64-linux-android,x86_64-linux-android
           rustflags: ""
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
-          tool: cargo-ndk
+          tool: cargo-ndk@4.1.2
       - name: Build
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
@@ -104,7 +104,7 @@ jobs:
           grep -q '^package org.rgbtools' dist/rgb_lib.kt
           (cd out && find jniLibs -type f ! -name librgblibuniffi.so -delete && zip -q -9 -r ../dist/rgb-lib-android-jni.zip jniLibs)
           unzip -l dist/rgb-lib-android-jni.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android
           path: dist
@@ -117,7 +117,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
