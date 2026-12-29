@@ -1,0 +1,130 @@
+name: Mobile bindings
+
+# Builds the uniffi bindings for iOS and Android. A `mobile-v*` tag also
+# publishes them as a GitHub release.
+on:
+  push:
+    branches: [ "ks/mobile-**" ]
+    tags: [ "mobile-v*" ]
+  pull_request:
+    branches: [ "ks/dev" ]
+    paths: [ "bindings/uniffi/**", ".github/workflows/mobile.yml" ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  UNIFFI: bindings/uniffi
+
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      IOS_DEPLOYMENT_TARGET: "16.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: 1.98.0
+          target: aarch64-apple-ios,aarch64-apple-ios-sim
+          rustflags: ""
+      - name: Build
+        run: |
+          IPHONEOS_DEPLOYMENT_TARGET=$IOS_DEPLOYMENT_TARGET \
+          CFLAGS_aarch64_apple_ios="-mios-version-min=$IOS_DEPLOYMENT_TARGET" \
+          CXXFLAGS_aarch64_apple_ios="-mios-version-min=$IOS_DEPLOYMENT_TARGET" \
+            cargo build --manifest-path $UNIFFI/Cargo.toml --release --lib --target aarch64-apple-ios
+          cargo build --manifest-path $UNIFFI/Cargo.toml --release --lib --target aarch64-apple-ios-sim
+      - name: Generate the Swift binding
+        run: |
+          cargo run --manifest-path $UNIFFI/Cargo.toml --bin rgb-lib-uniffi-bindgen -- \
+            generate $UNIFFI/src/rgb-lib.udl --language swift --no-format --out-dir out/swift
+          mv out/swift/rgb_lib.swift out/RgbLib.swift
+      - name: Assemble the xcframework
+        run: |
+          for arch in ios ios-sim; do
+            framework=out/$arch/rgb_libFFI.framework
+            mkdir -p $framework/Headers $framework/Modules
+            cp out/swift/rgb_libFFI.h $framework/Headers/
+            echo '#import "rgb_libFFI.h"' > $framework/Headers/rgb_libFFI-umbrella.h
+            printf 'framework module rgb_libFFI {\n  umbrella header "rgb_libFFI-umbrella.h"\n\n  export *\n  module * { export * }\n}\n' > $framework/Modules/module.modulemap
+            cp $UNIFFI/target/aarch64-apple-$arch/release/librgblibuniffi.a $framework/rgb_libFFI
+            strip -S $framework/rgb_libFFI
+          done
+          mkdir -p dist
+          xcodebuild -create-xcframework -framework out/ios/rgb_libFFI.framework \
+            -framework out/ios-sim/rgb_libFFI.framework -output out/rgb_libFFI.xcframework
+          (cd out && zip -q -9 -r ../dist/rgb_libFFI.xcframework.zip rgb_libFFI.xcframework)
+          cp out/RgbLib.swift dist/
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios
+          path: dist
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: 1.98.0
+          target: aarch64-linux-android,x86_64-linux-android
+          rustflags: ""
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: Build
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          # Android 15 devices may use 16 KB memory pages.
+          RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          out="$PWD/out/jniLibs"
+          cd $UNIFFI
+          cargo ndk --platform 24 -t arm64-v8a -t x86_64 -o "$out" build --release --lib
+      - name: Generate the Kotlin binding
+        run: |
+          printf '[bindings.kotlin]\npackage_name = "org.rgbtools"\ncdylib_name = "rgblibuniffi"\nandroid = true\n' > out/uniffi.toml
+          cargo run --manifest-path $UNIFFI/Cargo.toml --bin rgb-lib-uniffi-bindgen -- \
+            generate $UNIFFI/src/rgb-lib.udl --language kotlin --no-format --config out/uniffi.toml --out-dir out/kotlin
+          mkdir -p dist
+          cp "$(find out/kotlin -name '*.kt')" dist/rgb_lib.kt
+          grep -q '^package org.rgbtools' dist/rgb_lib.kt
+          (cd out && find jniLibs -type f ! -name librgblibuniffi.so -delete && zip -q -9 -r ../dist/rgb-lib-android-jni.zip jniLibs)
+          unzip -l dist/rgb-lib-android-jni.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/mobile-v')
+    needs: [ ios, android ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "$GITHUB_REF_NAME" --notes "uniffi bindings for iOS and Android, built from $GITHUB_SHA." *
+        env:
+          GH_TOKEN: ${{ github.token }}
