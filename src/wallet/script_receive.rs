@@ -71,7 +71,8 @@ pub enum ScriptReceive {
         /// Why it was refused.
         reason: String,
         /// The base64-encoded consignment of a donation, whose TX doesn't depend on the ACK: if
-        /// it's out, this is the proof of what it has moved to the script.
+        /// it's out, this is the proof of what it has moved to the script. No longer on the proxy,
+        /// but its sender has it too.
         donation: Option<String>,
     },
     /// A valid transfer, to be saved and then ACKed with [`Wallet::ack_script_transfer`].
@@ -362,13 +363,6 @@ impl Wallet {
             refuse!("the output holds {amount_sat} sats, less than {min_amount_sat}");
         }
 
-        // a released TX has to stay available long enough for it to be retrieved
-        if donation.is_none()
-            && sender_proxy_retention_grace(&sender_proxy)? < min_sender_retention_grace()
-        {
-            refuse!("the sender's proxy doesn't keep a released TX long enough");
-        }
-
         let safe_height = NonZeroU32::new(self.safe_height(min_confirmations)?);
         let checked = AssetSchema::try_from(consignment.schema_id()).and_then(|asset_schema| {
             self.check_schema_support(&asset_schema)?;
@@ -386,6 +380,13 @@ impl Wallet {
             Ok(_) => {}
             Err(e) if refuses_transfer(&e) => refuse!("{e}"),
             Err(e) => return Err(e),
+        }
+
+        // a released TX has to stay available long enough for it to be retrieved
+        if donation.is_none()
+            && sender_proxy_retention_grace(&sender_proxy)? < min_sender_retention_grace()
+        {
+            refuse!("the sender's proxy doesn't keep a released TX long enough");
         }
 
         Ok(Ok(ScriptTransfer {
