@@ -824,6 +824,8 @@ mod onchain_swap;
 mod refresh;
 #[cfg(feature = "electrum")]
 mod rust_only;
+#[cfg(feature = "electrum")]
+mod script_receive;
 #[cfg(feature = "_online")]
 mod send;
 #[cfg(feature = "electrum")]

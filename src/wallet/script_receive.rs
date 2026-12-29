@@ -1,0 +1,482 @@
+//! Receiving an asset on a script that isn't one of the wallet's, through a regular RGB invoice.
+//!
+//! The invoice pays a witness output with the given script (e.g. an HTLC), so it reserves no UTXO
+//! and any wallet speaking the proxy protocol can pay it. The payment is checked before it's
+//! ACKed, hence (unless it's a donation) before the sender's TX is released: one that doesn't
+//! match what was asked for is refused while the sender still holds its assets.
+//!
+//! Nothing is saved to the wallet DB: the caller keeps the [`ScriptInvoice`] and, before ACKing it,
+//! the [`ScriptTransfer`]. The received allocation is taken into the stash with
+//! [`Wallet::accept_transfer_pinned`], once the TX is confirmed.
+
+use super::rust_only::ExpectedTransfer;
+use super::*;
+
+/// An invoice paying a script, created by [`Wallet::script_invoice`].
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ScriptInvoice {
+    /// The invoice string, for the sender.
+    pub invoice: String,
+    /// The (witness) recipient ID of the script.
+    pub recipient_id: String,
+    /// The transport endpoints of the invoice.
+    pub transport_endpoints: Vec<String>,
+    /// UNIX timestamp of the invoice expiration.
+    pub expiration_timestamp: u64,
+    /// Seed of the invoice's Ed25519 key. It can't move funds, but reads and answers the transfers
+    /// to the invoice.
+    pub secret_key: [u8; 32],
+}
+
+impl fmt::Debug for ScriptInvoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScriptInvoice")
+            .field("invoice", &self.invoice)
+            .field("expiration_timestamp", &self.expiration_timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A transfer paying a [`ScriptInvoice`], validated but not ACKed yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptTransfer {
+    /// The transfer consignment, base64-encoded.
+    pub consignment: String,
+    /// ID of the witness TX.
+    pub txid: String,
+    /// Output of the witness TX paying the script.
+    pub vout: u32,
+    /// Blinding of the seal on that output.
+    pub blinding: u64,
+    /// Bitcoin amount of that output.
+    pub amount_sat: u64,
+    /// Whether the sender's TX doesn't depend on the ACK (it may be broadcast already).
+    pub donation: bool,
+    proxy_url: String,
+    transfer_id: String,
+    sender_proxy: String,
+    sender_pubkey: String,
+    consignment_hash: String,
+}
+
+/// What [`Wallet::fetch_script_transfer`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptReceive {
+    /// No transfer to the invoice yet.
+    Waiting,
+    /// The transfer doesn't pay what was asked for. It has been NACKed, unless a donation.
+    Refused {
+        /// Why it was refused.
+        reason: String,
+        /// Whether the sender's TX doesn't depend on the ACK (it may be broadcast already).
+        donation: bool,
+    },
+    /// A valid transfer, to be saved and then ACKed with [`Wallet::ack_script_transfer`].
+    Received(Box<ScriptTransfer>),
+}
+
+struct RefusedTransfer {
+    reason: String,
+    donation: bool,
+}
+
+/// Whether the error is about the transfer itself, so that checking it again can't succeed.
+fn refuses_transfer(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::InvalidConsignment
+            | Error::ConsignmentRejected { .. }
+            | Error::UnexpectedTransfer { .. }
+            | Error::UnsupportedSchema { .. }
+    )
+}
+
+impl Wallet {
+    /// Create an invoice for the `expected` transfer, of a fungible amount, paying a witness output
+    /// with the given script, and reserve it on the proxies of `transport_endpoints`.
+    ///
+    /// <div class="warning">This method is meant for special usage on HTLC outpoints</div>
+    pub fn script_invoice(
+        &self,
+        online: Online,
+        script_pubkey: ScriptBuf,
+        expected: &ExpectedTransfer,
+        expiration_timestamp: u64,
+        transport_endpoints: Vec<String>,
+    ) -> Result<ScriptInvoice, Error> {
+        info!(self.logger(), "Creating script invoice...");
+        self.check_online(online)?;
+        let Assignment::Fungible(amount @ 1..) = expected.assignment else {
+            return Err(Error::InvalidAssignment);
+        };
+        if !expected
+            .asset_schema
+            .supports_assignment(&expected.assignment)
+        {
+            return Err(Error::InvalidAssignment);
+        }
+        let contract_id =
+            ContractId::from_str(&expected.asset_id).map_err(|_| Error::AssetNotFound {
+                asset_id: expected.asset_id.clone(),
+            })?;
+        AddressPayload::from_script(&script_pubkey).map_err(|_| Error::InvalidRecipientID)?;
+        if transport_endpoints.is_empty() {
+            return Err(Error::InvalidTransportEndpoints {
+                details: s!("must provide at least a transport endpoint"),
+            });
+        }
+        self.check_transport_endpoints(&transport_endpoints)?;
+        let endpoints = self.convert_transport_endpoints(&transport_endpoints)?;
+        let now = now().unix_timestamp();
+        let expiration = i64::try_from(expiration_timestamp)
+            .ok()
+            .filter(|e| *e > now && *e <= now + i64::from(MAX_EXPIRATION_SECS))
+            .ok_or(Error::InvalidExpiration)?;
+
+        let beneficiary =
+            XChainNet::with(self.chain_net(), beneficiary_from_script_buf(script_pubkey));
+        let recipient_id = beneficiary.to_string();
+        let secret_key = gen_ed25519();
+        let public_key = secret_key.verifying_key().to_bytes();
+        let mut builder = RgbInvoiceBuilder::new(beneficiary)
+            .set_schema(expected.asset_schema.into())
+            .set_contract(contract_id)
+            .set_amount_raw(amount)
+            .set_expiry_timestamp(expiration)
+            .set_public_key(public_key)
+            .set_encryption(Encryption::Required.into())
+            .add_transports(
+                transport_endpoints
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|_| Error::InvalidTransportEndpoints {
+                details: s!("cannot add the transport endpoints to the invoice"),
+            })?;
+        if let Some(state_name) = expected.assignment.state_name() {
+            builder = builder.set_assignment_name(state_name);
+        }
+        let invoice = builder.finish().to_string();
+
+        let public_key = hex::encode(public_key);
+        let invoice_id = invoice_id(&recipient_id, &public_key);
+        self.reserve_script_invoice(&endpoints, &invoice_id, &public_key, expiration)?;
+
+        info!(self.logger(), "Create script invoice completed");
+        Ok(ScriptInvoice {
+            invoice,
+            recipient_id,
+            transport_endpoints,
+            expiration_timestamp,
+            secret_key: secret_key.to_bytes(),
+        })
+    }
+
+    /// Reserve the invoice, for a single transfer, on every endpoint that can take it.
+    fn reserve_script_invoice(
+        &self,
+        endpoints: &[String],
+        invoice_id: &str,
+        public_key: &str,
+        expiration: i64,
+    ) -> Result<(), Error> {
+        let expiration = expiration.to_string();
+        let mut failure = Error::NoValidTransportEndpoint;
+        let mut reserved = false;
+        for endpoint in endpoints {
+            if check_proxy(endpoint).is_err() {
+                continue;
+            }
+            let signature = self.online_data().as_ref().and_then(|online_data| {
+                online_data.proxy_auth_signature(
+                    endpoint,
+                    &prepare_invoice_auth_message(invoice_id, &expiration, public_key, 1),
+                )
+            });
+            let Ok(res) = ProxyClient::new(endpoint)?.prepare_invoice(
+                invoice_id,
+                &expiration,
+                public_key,
+                1,
+                signature,
+            ) else {
+                continue;
+            };
+            match res.error.map(map_proxy_error) {
+                None => reserved = true,
+                Some(e @ Error::ProxyDraining) => failure = e,
+                Some(e) => return Err(e),
+            }
+        }
+        if reserved { Ok(()) } else { Err(failure) }
+    }
+
+    /// Look for the transfer paying the invoice on its proxies and validate it.
+    ///
+    /// It has to pay the script exactly `expected`, on a single output holding at least
+    /// `min_amount_sat`. One that doesn't is refused: NACKed and deleted from the proxy, so that
+    /// the invoice can still be paid. A transfer that can't be checked now (e.g. the indexer is
+    /// unreachable) is left there and the error returned.
+    ///
+    /// <div class="warning">This method is meant for special usage on HTLC outpoints</div>
+    pub fn fetch_script_transfer(
+        &self,
+        online: Online,
+        invoice: &ScriptInvoice,
+        expected: &ExpectedTransfer,
+        min_amount_sat: u64,
+    ) -> Result<ScriptReceive, Error> {
+        self.check_online(online)?;
+        let public_key = ed25519_from_seed(&invoice.secret_key)
+            .verifying_key()
+            .to_bytes();
+        let invoice_id = invoice_id(&invoice.recipient_id, &hex::encode(public_key));
+        for proxy_url in self.convert_transport_endpoints(&invoice.transport_endpoints)? {
+            let Some((transfer_id, posted)) =
+                self.find_invoice_transfer(&proxy_url, &invoice_id, &invoice.secret_key)?
+            else {
+                continue;
+            };
+            let checked = self.check_script_transfer(
+                invoice,
+                expected,
+                min_amount_sat,
+                &proxy_url,
+                &transfer_id,
+                &posted,
+            )?;
+            let refused = match checked {
+                Ok(transfer) => return Ok(ScriptReceive::Received(Box::new(transfer))),
+                Err(refused) => refused,
+            };
+            warn!(
+                self.logger(),
+                "Refusing transfer {transfer_id} to a script invoice: {}", refused.reason
+            );
+            // the consignment of a donation is the only proof of what its TX has moved already
+            if !refused.donation {
+                if let Ok(sender_proxy) =
+                    self.convert_transport_endpoint_url(&posted.sender_transport_endpoint)
+                    && let Err(e) = self.sign_and_post_ack(
+                        &sender_proxy,
+                        &transfer_id,
+                        false,
+                        &posted.consignment_hash,
+                        &invoice.secret_key,
+                    )
+                {
+                    warn!(self.logger(), "Failed to post NACK: {e}");
+                }
+                Self::release_transfer_data(
+                    self.logger(),
+                    &proxy_url,
+                    &transfer_id,
+                    &invoice.secret_key,
+                    true,
+                );
+            }
+            return Ok(ScriptReceive::Refused {
+                reason: refused.reason,
+                donation: refused.donation,
+            });
+        }
+        Ok(ScriptReceive::Waiting)
+    }
+
+    fn check_script_transfer(
+        &self,
+        invoice: &ScriptInvoice,
+        expected: &ExpectedTransfer,
+        min_amount_sat: u64,
+        proxy_url: &str,
+        transfer_id: &str,
+        posted: &GetConsignmentResponse,
+    ) -> Result<Result<ScriptTransfer, RefusedTransfer>, Error> {
+        let mut donation = false;
+        macro_rules! refuse {
+            ($($reason:tt)*) => {
+                return Ok(Err(RefusedTransfer { reason: format!($($reason)*), donation }))
+            };
+        }
+
+        let Ok(sender_proxy) =
+            self.convert_transport_endpoint_url(&posted.sender_transport_endpoint)
+        else {
+            refuse!("invalid sender transport endpoint");
+        };
+        let Some(blinding) = Self::proxy_seal_blinding(&invoice.secret_key, &posted.sender_pk)?
+        else {
+            refuse!("invalid sender public key");
+        };
+        let decrypted = general_purpose::STANDARD
+            .decode(&posted.consignment)
+            .ok()
+            .and_then(|raw| {
+                self.decrypt_blob_with_shared_key(
+                    raw,
+                    Encryption::Required,
+                    &invoice.secret_key,
+                    &posted.sender_pk,
+                    &posted.consignment_hash,
+                )
+                .ok()
+            });
+        let Some(bytes) = decrypted else {
+            refuse!("the consignment cannot be decrypted");
+        };
+        let Ok(consignment) = RgbTransfer::load(&bytes[..]) else {
+            refuse!("the consignment cannot be decoded");
+        };
+
+        let script_pubkey = script_buf_from_recipient_id(invoice.recipient_id.clone())?
+            .ok_or(Error::InvalidRecipientID)?;
+        let matcher = ReceiveMatcher::Witness(script_pubkey, Some(blinding));
+        let spent = Self::known_spent_opouts(&consignment);
+        let (witness_id, vout, amount_sat) = {
+            let mut payments = self.find_payments(&consignment, &matcher, &spent);
+            let (Some(payment), None) = (payments.next(), payments.next()) else {
+                refuse!("the consignment doesn't pay the script exactly once");
+            };
+            let tx = &payment.bundle.tx;
+            donation = Self::donation_signed_tx(tx).is_some();
+            let vout = payment
+                .payment_seal
+                .vout()
+                .ok_or(InternalError::Unexpected)?;
+            let amount_sat = tx.output[vout as usize].value.to_sat();
+            (payment.bundle.witness_id(), vout, amount_sat)
+        };
+        if amount_sat < min_amount_sat {
+            refuse!("the output holds {amount_sat} sats, less than {min_amount_sat}");
+        }
+
+        let checked = AssetSchema::try_from(consignment.schema_id()).and_then(|asset_schema| {
+            self.check_schema_support(&asset_schema)?;
+            Self::validate_expected_transfer_intent(&consignment, &asset_schema, expected)?;
+            self.validate_transfer_to_vout(
+                &consignment,
+                witness_id,
+                vout,
+                asset_schema,
+                Some(expected),
+            )
+        });
+        match checked {
+            Ok(_) => {}
+            Err(e) if refuses_transfer(&e) => refuse!("{e}"),
+            Err(e) => return Err(e),
+        }
+
+        Ok(Ok(ScriptTransfer {
+            consignment: general_purpose::STANDARD.encode(&bytes),
+            txid: witness_id.to_string(),
+            vout,
+            blinding,
+            amount_sat,
+            donation,
+            proxy_url: proxy_url.to_string(),
+            transfer_id: transfer_id.to_string(),
+            sender_proxy,
+            sender_pubkey: posted.sender_pk.clone(),
+            consignment_hash: posted.consignment_hash.clone(),
+        }))
+    }
+
+    /// ACK a transfer returned by [`Wallet::fetch_script_transfer`] and broadcast the TX the ACK
+    /// releases.
+    ///
+    /// Save the transfer first: the ACK lets the sender's TX out, and the consignment is needed to
+    /// spend the allocation. Returns `false` if the TX hasn't been released (yet), as for a batch
+    /// some recipient of which didn't ACK. It can be called again, until it returns `true`.
+    ///
+    /// <div class="warning">This method is meant for special usage on HTLC outpoints</div>
+    pub fn ack_script_transfer(
+        &self,
+        online: Online,
+        invoice: &ScriptInvoice,
+        transfer: &ScriptTransfer,
+    ) -> Result<bool, Error> {
+        info!(self.logger(), "ACKing transfer to a script invoice...");
+        self.check_online(online)?;
+        let ack = self.sign_and_post_ack(
+            &transfer.sender_proxy,
+            &transfer.transfer_id,
+            true,
+            &transfer.consignment_hash,
+            &invoice.secret_key,
+        );
+        let released = match ack {
+            Ok(res) => match (res.signed_tx, res.signed_tx_hash) {
+                (Some(tx), Some(hash)) => self.released_tx(invoice, transfer, &tx, &hash)?,
+                _ => None,
+            },
+            // the sender of a donation may have no operation on its proxy
+            Err(Error::OperationNotFound) if transfer.donation => None,
+            Err(e) => return Err(e),
+        };
+        let tx = match released {
+            Some(tx) => tx,
+            None if transfer.donation => self.donated_tx(transfer)?,
+            None => return Ok(false),
+        };
+        self.broadcast_tx(tx)?;
+        Self::release_transfer_data(
+            self.logger(),
+            &transfer.proxy_url,
+            &transfer.transfer_id,
+            &invoice.secret_key,
+            false,
+        );
+        info!(self.logger(), "ACK transfer to a script invoice completed");
+        Ok(true)
+    }
+
+    /// The TX released by the ACK, `None` if it isn't the one of the transfer.
+    fn released_tx(
+        &self,
+        invoice: &ScriptInvoice,
+        transfer: &ScriptTransfer,
+        signed_tx: &str,
+        signed_tx_hash: &str,
+    ) -> Result<Option<BdkTransaction>, Error> {
+        let tx = general_purpose::STANDARD
+            .decode(signed_tx)
+            .ok()
+            .and_then(|raw| {
+                self.decrypt_blob_with_shared_key(
+                    raw,
+                    Encryption::Required,
+                    &invoice.secret_key,
+                    &transfer.sender_pubkey,
+                    signed_tx_hash,
+                )
+                .ok()
+            })
+            .and_then(|bytes| {
+                bdk_wallet::bitcoin::consensus::encode::deserialize::<BdkTransaction>(&bytes).ok()
+            })
+            .filter(|tx| tx.compute_txid().to_string() == transfer.txid);
+        if tx.is_none() {
+            warn!(
+                self.logger(),
+                "Ignoring an invalid released TX for {}", transfer.txid
+            );
+        }
+        Ok(tx)
+    }
+
+    /// The signed TX the consignment of a donation carries.
+    fn donated_tx(&self, transfer: &ScriptTransfer) -> Result<BdkTransaction, Error> {
+        let bytes = general_purpose::STANDARD
+            .decode(&transfer.consignment)
+            .map_err(|_| Error::InvalidConsignment)?;
+        let consignment = RgbTransfer::load(&bytes[..]).map_err(|_| Error::InvalidConsignment)?;
+        consignment
+            .bundles
+            .iter()
+            .find(|bundle| bundle.witness_id().to_string() == transfer.txid)
+            .and_then(|bundle| Self::donation_signed_tx(&bundle.tx))
+            .ok_or(Error::InvalidConsignment)
+    }
+}

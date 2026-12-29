@@ -12,6 +12,8 @@ pub(crate) mod offline;
 #[cfg(feature = "_online")]
 pub(crate) mod online;
 pub mod rust_only;
+#[cfg(feature = "_online")]
+pub mod script_receive;
 pub(crate) mod singlesig;
 pub mod utils;
 #[cfg(feature = "vss")]

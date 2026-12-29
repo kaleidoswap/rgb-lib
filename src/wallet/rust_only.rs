@@ -3854,18 +3854,58 @@ impl Wallet {
         let graph_seal = GraphSeal::with_blinded_vout(vout, blinding);
         runtime.store_secret_seal(graph_seal)?;
 
+        let (valid_consignment, received) = self.validate_transfer_to_vout(
+            &consignment,
+            witness_id,
+            vout,
+            asset_schema,
+            expected.as_ref(),
+        )?;
+        let blockchain_resolver = self.blockchain_resolver();
+        let resolver = OffchainResolver {
+            witness_id: Some(witness_id),
+            consignment: &consignment,
+            fallback: &blockchain_resolver,
+        };
+
+        let valid_contract = valid_consignment.clone().into_valid_contract();
+        let media_digests = self
+            .extract_attachments(&runtime, &valid_contract, asset_schema)?
+            .iter()
+            .map(|a| hex::encode(a.digest))
+            .collect::<HashSet<_>>();
+        runtime.import_contract(valid_contract, &self.blockchain_resolver())?;
+
+        runtime.accept_transfer(valid_consignment, &resolver)?;
+        drop(runtime);
+        txn.commit()?;
+
+        info!(self.logger(), "Accept transfer completed");
+        Ok((consignment, received, media_digests))
+    }
+
+    /// Validate a transfer whose witness TX may not have been broadcast yet, without accepting it,
+    /// returning it along with the assignments sealed to output `vout` of the witness TX.
+    pub(crate) fn validate_transfer_to_vout(
+        &self,
+        consignment: &RgbTransfer,
+        witness_id: RgbTxid,
+        vout: u32,
+        asset_schema: AssetSchema,
+        expected: Option<&ExpectedTransfer>,
+    ) -> Result<(ValidTransfer, Vec<Assignment>), Error> {
         // validated as a refresh validates a received consignment, its claims (mint locks)
         // confirmed right away as there's no transfer to keep waiting for them
         debug!(self.logger(), "Validating consignment...");
         let validation_config = self.received_validation_config(asset_schema, None);
         let pending = validate_with_claims(
-            &consignment,
+            consignment,
             ClaimResolution::Evm(self.evm_rpc_urls()),
             &validation_config,
         )
         .map_err(|e| self.received_validation_error(e))?;
         let received_rgb_assignments = self.extract_received_assignments(
-            &consignment,
+            consignment,
             witness_id,
             PaymentSeal::WitnessVout(vout),
         );
@@ -3873,7 +3913,7 @@ impl Wallet {
         let blockchain_resolver = self.blockchain_resolver();
         let resolver = OffchainResolver {
             witness_id: Some(witness_id),
-            consignment: &consignment,
+            consignment,
             fallback: &blockchain_resolver,
         };
         let valid_consignment = self.check_received_consignment(
@@ -3908,27 +3948,14 @@ impl Wallet {
         let mut received: Vec<Assignment> = received_rgb_assignments.into_values().collect();
         received.sort();
 
-        if let Some(ref expected) = expected {
+        if let Some(expected) = expected {
             Self::validate_expected_transfer_assignments(&received, expected)?;
         }
 
-        let valid_contract = valid_consignment.clone().into_valid_contract();
-        let media_digests = self
-            .extract_attachments(&runtime, &valid_contract, asset_schema)?
-            .iter()
-            .map(|a| hex::encode(a.digest))
-            .collect::<HashSet<_>>();
-        runtime.import_contract(valid_contract, &self.blockchain_resolver())?;
-
-        runtime.accept_transfer(valid_consignment, &resolver)?;
-        drop(runtime);
-        txn.commit()?;
-
-        info!(self.logger(), "Accept transfer completed");
-        Ok((consignment, received, media_digests))
+        Ok((valid_consignment, received))
     }
 
-    fn validate_expected_transfer_intent(
+    pub(crate) fn validate_expected_transfer_intent(
         consignment: &RgbTransfer,
         asset_schema: &AssetSchema,
         expected: &ExpectedTransfer,
