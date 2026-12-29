@@ -94,7 +94,7 @@ fn parse_proxy_auth_keys(
 
 /// Request the ACKs of the operation of `transfer_ids` from the sender proxy (`ack.get`), signing
 /// the request with the operation (sender) key.
-fn get_ack_signed(
+pub(crate) fn get_ack_signed(
     proxy_client: &ProxyClient,
     transfer_ids: &[String],
     sender_sk: &ed25519_dalek::SigningKey,
@@ -107,7 +107,7 @@ fn get_ack_signed(
 
 /// Revoke the signed TXs of the operation of `transfer_ids` on the sender proxy (`ack.clean`),
 /// signing the request with the operation (sender) key.
-fn clean_ack_signed(
+pub(crate) fn clean_ack_signed(
     proxy_client: &ProxyClient,
     transfer_ids: &[String],
     sender_sk: &ed25519_dalek::SigningKey,
@@ -281,7 +281,7 @@ fn broadcast_deadline(
 /// Minimum time between the expiration of an outgoing operation and the earliest invoice
 /// expiration among its recipients (see [`INVOICE_EXPIRATION_MARGIN_SECS`]), following the clock
 /// skew margin it accounts for.
-fn invoice_expiration_margin() -> u32 {
+pub(crate) fn invoice_expiration_margin() -> u32 {
     #[cfg(test)]
     if let Some(skew_margin) = mock_clock_skew_margin() {
         return 2 * skew_margin;
@@ -301,7 +301,7 @@ fn evm_rpc_urls(evm_chains: &HashMap<u64, EvmChain>) -> HashMap<u64, String> {
 /// the future, since one expiring sooner could already be expired on the sender proxy's clock,
 /// and at most [`MAX_EXPIRATION_SECS`] in the future. For a proxy recipient the invoice
 /// expiration bounds it further, but a donation has none.
-fn check_operation_expiration(expiration_timestamp: i64) -> Result<(), Error> {
+pub(crate) fn check_operation_expiration(expiration_timestamp: i64) -> Result<(), Error> {
     let now_ts = now().unix_timestamp();
     if expiration_timestamp < now_ts + i64::from(clock_skew_margin())
         || expiration_timestamp > now_ts + i64::from(MAX_EXPIRATION_SECS)

@@ -446,7 +446,29 @@ struct PsbtOpMeta {
     batch_transfer_idx: Option<i32>,
     #[serde(default)]
     broadcast: PsbtBroadcastState,
+    /// Set while a proxy may hand the signed witness tx to a recipient.
+    #[serde(default)]
+    posted: Option<PsbtOpPosted>,
     hashes: PsbtOpPayloadHashes,
+}
+
+/// Where the signed witness tx of an operation was left, and until when a recipient that got it
+/// from there may broadcast it.
+#[cfg(feature = "_online")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PsbtOpPosted {
+    pub(crate) transfer_id: String,
+    pub(crate) proxy_url: String,
+    pub(crate) deadline: u64,
+}
+
+#[cfg(feature = "_online")]
+impl PsbtOpPosted {
+    /// Whether the deadline has passed on any clock.
+    pub(crate) fn is_over(&self) -> bool {
+        let over = self.deadline.saturating_add(u64::from(clock_skew_margin()));
+        u64::try_from(now().unix_timestamp()).is_ok_and(|now| now > over)
+    }
 }
 
 #[cfg(feature = "_online")]
@@ -3085,6 +3107,7 @@ impl Wallet {
             created_at: now().unix_timestamp(),
             batch_transfer_idx: None,
             broadcast: PsbtBroadcastState::NotAttempted,
+            posted: None,
             hashes: PsbtOpPayloadHashes::new(
                 serialized_fascia.as_bytes(),
                 colored_psbt.as_bytes(),
@@ -3347,6 +3370,13 @@ impl Wallet {
                 ),
             });
         }
+        if meta.posted.as_ref().is_some_and(|posted| !posted.is_over()) {
+            return Err(Error::InvalidPsbtOperationStatus {
+                details: format!(
+                    "a recipient may still broadcast operation {operation_id}; revoke its payment"
+                ),
+            });
+        }
         if meta.broadcast != PsbtBroadcastState::NotAttempted {
             let expired = match batch_transfer_idx {
                 Some(idx) => self.psbt_op_batch_expired(idx)?,
@@ -3457,7 +3487,7 @@ impl Wallet {
             if meta.status != PsbtOperationStatus::Prepared {
                 continue;
             }
-            if meta.broadcast == PsbtBroadcastState::NotAttempted {
+            if meta.broadcast == PsbtBroadcastState::NotAttempted && meta.posted.is_none() {
                 continue;
             }
             let linked = match meta.batch_transfer_idx {
@@ -3548,6 +3578,101 @@ impl Wallet {
             | PsbtBroadcastState::Ambiguous
             | PsbtBroadcastState::Observed => Ok(()),
         }
+    }
+
+    /// Record that the signed witness tx is about to be left with a proxy: from here the operation
+    /// can't be rolled back until [cleared](Self::psbt_op_clear_posted). Leaving it for another
+    /// payment or with another proxy meanwhile is refused.
+    pub(crate) fn psbt_op_mark_posted(
+        &self,
+        operation_id: &str,
+        mut posted: PsbtOpPosted,
+    ) -> Result<(), Error> {
+        let mut meta = self.psbt_op_read_meta(operation_id)?;
+        if meta.status != PsbtOperationStatus::Prepared {
+            return Err(Error::InvalidPsbtOperationStatus {
+                details: format!(
+                    "operation {operation_id} is {:?}, expected Prepared",
+                    meta.status
+                ),
+            });
+        }
+        if let Some(earlier) = &meta.posted {
+            if earlier.transfer_id != posted.transfer_id || earlier.proxy_url != posted.proxy_url {
+                return Err(Error::InvalidPsbtOperationStatus {
+                    details: format!("operation {operation_id} is already posted elsewhere"),
+                });
+            }
+            posted.deadline = std::cmp::max(posted.deadline, earlier.deadline);
+        }
+        let over = posted
+            .deadline
+            .saturating_add(u64::from(clock_skew_margin()));
+        if let Some(idx) = self.psbt_op_resolve_batch_idx(&meta)? {
+            if self.psbt_op_batch_status(idx)? != Some(TransferStatus::Initiated) {
+                return Err(Error::InvalidPsbtOperationStatus {
+                    details: format!(
+                        "operation {operation_id} batch transfer {idx} is no longer Initiated"
+                    ),
+                });
+            }
+            let expiration = self
+                .psbt_op_batch(idx)?
+                .and_then(|batch_transfer| batch_transfer.expiration);
+            // an expired batch can be rolled back
+            if expiration.is_some_and(|expiration| {
+                u64::try_from(expiration).is_ok_and(|expiration| expiration < over)
+            }) {
+                return Err(Error::InvalidExpiration);
+            }
+        }
+        meta.posted = Some(posted);
+        self.psbt_op_write_meta(operation_id, &meta)
+    }
+
+    /// The txid of an operation and where its signed witness tx was left, if it was.
+    pub(crate) fn psbt_op_posted(
+        &self,
+        operation_id: &str,
+    ) -> Result<(String, Option<PsbtOpPosted>), Error> {
+        let meta = self.psbt_op_read_meta(operation_id)?;
+        Ok((meta.txid, meta.posted))
+    }
+
+    /// Record that no recipient can get the signed witness tx anymore. A broadcast attempt of the
+    /// caller's stays recorded.
+    pub(crate) fn psbt_op_clear_posted(&self, operation_id: &str) -> Result<(), Error> {
+        let mut meta = self.psbt_op_read_meta(operation_id)?;
+        if meta.posted.take().is_some() {
+            self.psbt_op_write_meta(operation_id, &meta)?;
+        }
+        Ok(())
+    }
+
+    /// The transfer consignment of `asset_id` a PSBT operation has generated, for the recipient of
+    /// an output that isn't the wallet's.
+    ///
+    /// <div class="warning">This method is meant for special usage and is normally not needed, use
+    /// it only if you know what you're doing</div>
+    pub fn psbt_op_consignment(
+        &self,
+        operation_id: &str,
+        asset_id: &str,
+    ) -> Result<Vec<u8>, Error> {
+        let meta = self.psbt_op_read_meta(operation_id)?;
+        let expected =
+            meta.hashes
+                .consignments
+                .get(asset_id)
+                .ok_or_else(|| Error::AssetNotFound {
+                    asset_id: asset_id.to_string(),
+                })?;
+        Self::psbt_op_require_file_hash(
+            operation_id,
+            &format!("consignment {asset_id}"),
+            &psbt_op_consignment_path(&self.psbt_op_dir(operation_id)?, asset_id),
+            expected,
+        )
     }
 
     /// Find a committed HTLC operation by witness txid (lost `operation_id` / retry).
