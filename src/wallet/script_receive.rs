@@ -9,9 +9,12 @@
 //! the [`ScriptTransfer`]. The received allocation is taken into the stash with
 //! [`Wallet::accept_transfer_pinned`], once the TX is confirmed.
 
-use super::online::{min_sender_retention_grace, sender_proxy_retention_grace};
+use super::online::{client_retention_grace, min_sender_retention_grace};
 use super::rust_only::ExpectedTransfer;
 use super::*;
+
+/// How long to wait for the sender's proxy, which the sender chose.
+const SENDER_PROXY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// An invoice paying a script, created by [`Wallet::script_invoice`].
 #[derive(Clone, Serialize, Deserialize)]
@@ -226,6 +229,10 @@ impl Wallet {
     /// unreachable), or whose history doesn't have `min_confirmations` yet
     /// ([`Error::UnsafeTransferHistory`]), is left there and the error returned.
     ///
+    /// The transfer names the proxy its sender wants the ACK on. Only the ones in `sender_proxies`
+    /// (transport endpoints, e.g. `rpcs://host/json-rpc`) are ever contacted: a transfer naming any
+    /// other is refused, without a NACK.
+    ///
     /// <div class="warning">This method is meant for special usage on HTLC outpoints</div>
     pub fn fetch_script_transfer(
         &self,
@@ -234,8 +241,10 @@ impl Wallet {
         expected: &ExpectedTransfer,
         min_amount_sat: u64,
         min_confirmations: u8,
+        sender_proxies: &[String],
     ) -> Result<ScriptReceive, Error> {
         self.check_online(online)?;
+        let sender_proxies = self.convert_transport_endpoints(sender_proxies)?;
         let public_key = ed25519_from_seed(&invoice.secret_key)
             .verifying_key()
             .to_bytes();
@@ -254,6 +263,7 @@ impl Wallet {
                 &proxy_url,
                 &transfer_id,
                 &posted,
+                &sender_proxies,
             )?;
             let refused = match checked {
                 Ok(transfer) => return Ok(ScriptReceive::Received(Box::new(transfer))),
@@ -267,8 +277,9 @@ impl Wallet {
             if refused.donation.is_none()
                 && let Ok(sender_proxy) =
                     self.convert_transport_endpoint_url(&posted.sender_transport_endpoint)
-                && let Err(e) = self.sign_and_post_ack(
-                    &sender_proxy,
+                && sender_proxies.contains(&sender_proxy)
+                && let Err(e) = self.sign_and_post_ack_with(
+                    &ProxyClient::with_timeout(&sender_proxy, SENDER_PROXY_TIMEOUT)?,
                     &transfer_id,
                     false,
                     &posted.consignment_hash,
@@ -302,6 +313,7 @@ impl Wallet {
         proxy_url: &str,
         transfer_id: &str,
         posted: &GetConsignmentResponse,
+        sender_proxies: &[String],
     ) -> Result<Result<ScriptTransfer, RefusedTransfer>, Error> {
         let mut donation = None;
         macro_rules! refuse {
@@ -359,6 +371,9 @@ impl Wallet {
             let amount_sat = tx.output[vout as usize].value.to_sat();
             (payment.bundle.witness_id(), vout, amount_sat)
         };
+        if !sender_proxies.contains(&sender_proxy) {
+            refuse!("the sender's proxy is not an accepted one");
+        }
         if amount_sat < min_amount_sat {
             refuse!("the output holds {amount_sat} sats, less than {min_amount_sat}");
         }
@@ -384,7 +399,10 @@ impl Wallet {
 
         // a released TX has to stay available long enough for it to be retrieved
         if donation.is_none()
-            && sender_proxy_retention_grace(&sender_proxy)? < min_sender_retention_grace()
+            && client_retention_grace(&ProxyClient::with_timeout(
+                &sender_proxy,
+                SENDER_PROXY_TIMEOUT,
+            )?)? < min_sender_retention_grace()
         {
             refuse!("the sender's proxy doesn't keep a released TX long enough");
         }
@@ -420,8 +438,8 @@ impl Wallet {
     ) -> Result<bool, Error> {
         info!(self.logger(), "ACKing transfer to a script invoice...");
         self.check_online(online)?;
-        let ack = self.sign_and_post_ack(
-            &transfer.sender_proxy,
+        let ack = self.sign_and_post_ack_with(
+            &ProxyClient::with_timeout(&transfer.sender_proxy, SENDER_PROXY_TIMEOUT)?,
             &transfer.transfer_id,
             true,
             &transfer.consignment_hash,
@@ -450,6 +468,48 @@ impl Wallet {
             false,
         );
         info!(self.logger(), "ACK transfer to a script invoice completed");
+        Ok(true)
+    }
+
+    /// NACK a transfer returned by [`Wallet::fetch_script_transfer`], e.g. because it isn't wanted
+    /// anymore, and delete it from the proxy, so that the invoice can be paid again.
+    ///
+    /// Returns `false`, and changes nothing, if it's too late: the transfer is a donation, or the
+    /// sender's proxy already has an ACK of it.
+    ///
+    /// <div class="warning">This method is meant for special usage on HTLC outpoints</div>
+    pub fn nack_script_transfer(
+        &self,
+        online: Online,
+        invoice: &ScriptInvoice,
+        transfer: &ScriptTransfer,
+    ) -> Result<bool, Error> {
+        info!(self.logger(), "NACKing transfer to a script invoice...");
+        self.check_online(online)?;
+        if transfer.donation {
+            return Ok(false);
+        }
+        match self.sign_and_post_ack_with(
+            &ProxyClient::with_timeout(&transfer.sender_proxy, SENDER_PROXY_TIMEOUT)?,
+            &transfer.transfer_id,
+            false,
+            &transfer.consignment_hash,
+            &invoice.secret_key,
+        ) {
+            Ok(_) => {}
+            Err(Error::ProxyCannotChange { .. } | Error::ProxyTxAlreadyReleased) => {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        }
+        Self::release_transfer_data(
+            self.logger(),
+            &transfer.proxy_url,
+            &transfer.transfer_id,
+            &invoice.secret_key,
+            true,
+        );
+        info!(self.logger(), "NACK transfer to a script invoice completed");
         Ok(true)
     }
 

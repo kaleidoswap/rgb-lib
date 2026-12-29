@@ -87,6 +87,10 @@ impl Setup {
     }
 
     fn fetch(&self) -> ScriptReceive {
+        self.fetch_from(&TRANSPORT_ENDPOINTS)
+    }
+
+    fn fetch_from(&self, sender_proxies: &[String]) -> ScriptReceive {
         self.receiver
             .wallet
             .fetch_script_transfer(
@@ -95,7 +99,15 @@ impl Setup {
                 &self.expected,
                 MIN_SAT,
                 MIN_CONFIRMATIONS,
+                sender_proxies,
             )
+            .unwrap()
+    }
+
+    fn nack(&self, transfer: &ScriptTransfer) -> bool {
+        self.receiver
+            .wallet
+            .nack_script_transfer(self.receiver.online, &self.invoice, transfer)
             .unwrap()
     }
 
@@ -282,6 +294,55 @@ fn short_retention_grace_is_refused() {
 
 #[test]
 #[parallel]
+fn other_sender_proxies_are_refused() {
+    initialize();
+    let other = [s!("rpc://127.0.0.1:1/json-rpc")];
+
+    for donation in [false, true] {
+        // without a NACK, the first transfer holds the sender's allocation
+        let mut s = setup();
+        let txid = s.pay(AMOUNT_SMALL, MIN_SAT, donation);
+        let ScriptReceive::Refused {
+            reason,
+            donation: consignment,
+        } = s.fetch_from(if donation { &[] } else { &other })
+        else {
+            panic!("expected a refused transfer");
+        };
+        assert!(reason.contains("proxy"));
+        assert_eq!(consignment.is_some(), donation);
+        assert_eq!(s.broadcast(&txid), donation);
+        assert_eq!(s.fetch(), ScriptReceive::Waiting);
+    }
+}
+
+#[test]
+#[parallel]
+fn nack() {
+    initialize();
+    let mut s = setup();
+
+    // a checked transfer can be given up until it's ACKed
+    let txid = s.pay(AMOUNT_SMALL, MIN_SAT, false);
+    let transfer = s.received();
+    assert!(s.nack(&transfer));
+    assert_eq!(s.fetch(), ScriptReceive::Waiting);
+    s.sender.refresh_all();
+    assert!(
+        s.sender
+            .check_test_transfer_status_sender(&txid, TransferStatus::Failed)
+    );
+    assert!(!s.broadcast(&txid));
+
+    let txid = s.pay(AMOUNT_SMALL, MIN_SAT, false);
+    let transfer = s.received();
+    assert!(s.ack(&transfer));
+    assert!(!s.nack(&transfer));
+    assert!(s.broadcast(&txid));
+}
+
+#[test]
+#[parallel]
 fn unsafe_history_is_not_acked() {
     initialize();
     let mut s = setup();
@@ -312,6 +373,7 @@ fn unsafe_history_is_not_acked() {
         &s.expected,
         MIN_SAT,
         u8::MAX,
+        &TRANSPORT_ENDPOINTS,
     );
     assert_matches!(deep, Err(Error::UnsafeTransferHistory { details }) if details.contains(&first));
     // it's not refused, only not safe yet

@@ -227,11 +227,16 @@ fn incoming_expired(batch_transfer: &DbBatchTransfer, now: i64) -> bool {
 /// after an operation expiration it keeps a released signed TX available to the recipients. A
 /// proxy not advertising it is considered to grant none.
 pub(crate) fn sender_proxy_retention_grace(proxy_url: &str) -> Result<u32, Error> {
+    client_retention_grace(&ProxyClient::new(proxy_url)?)
+}
+
+/// Same as [`sender_proxy_retention_grace`], with the given client.
+pub(crate) fn client_retention_grace(client: &ProxyClient) -> Result<u32, Error> {
     #[cfg(test)]
     if let Some(grace) = mock_retention_grace() {
         return Ok(grace);
     }
-    let res = ProxyClient::new(proxy_url)?.get_info()?;
+    let res = client.get_info()?;
     if let Some(err) = res.error {
         return Err(map_proxy_error(err));
     }
@@ -1894,13 +1899,30 @@ pub trait WalletOnline: WalletOffline {
         consignment_hash: &str,
         recipient_seed: &[u8],
     ) -> Result<PostAckResponse, Error> {
+        self.sign_and_post_ack_with(
+            &ProxyClient::new(sender_proxy)?,
+            transfer_id,
+            ack,
+            consignment_hash,
+            recipient_seed,
+        )
+    }
+
+    /// Same as [`sign_and_post_ack`](Self::sign_and_post_ack), with the given client.
+    fn sign_and_post_ack_with(
+        &self,
+        proxy_client: &ProxyClient,
+        transfer_id: &str,
+        ack: bool,
+        consignment_hash: &str,
+        recipient_seed: &[u8],
+    ) -> Result<PostAckResponse, Error> {
         let seed: [u8; 32] = recipient_seed.try_into().map_err(|_| Error::Internal {
             details: s!("invalid recipient secret key"),
         })?;
         let sk = ed25519_from_seed(&seed);
         let digest = Self::ack_digest(transfer_id, ack, consignment_hash);
         let sig = hex::encode(sign_ed25519(&sk, &digest));
-        let proxy_client = ProxyClient::new(sender_proxy)?;
         let res = proxy_client.post_ack(transfer_id, ack, &sig)?;
         if let Some(err) = res.error {
             return Err(map_proxy_error(err));
