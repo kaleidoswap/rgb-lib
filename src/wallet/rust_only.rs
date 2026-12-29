@@ -3860,6 +3860,7 @@ impl Wallet {
             vout,
             asset_schema,
             expected.as_ref(),
+            None,
         )?;
         let blockchain_resolver = self.blockchain_resolver();
         let resolver = OffchainResolver {
@@ -3886,6 +3887,9 @@ impl Wallet {
 
     /// Validate a transfer whose witness TX may not have been broadcast yet, without accepting it,
     /// returning it along with the assignments sealed to output `vout` of the witness TX.
+    ///
+    /// Fails with [`Error::UnsafeTransferHistory`] if a witness TX of its history, other than the
+    /// paying one, is mined above `safe_height`.
     pub(crate) fn validate_transfer_to_vout(
         &self,
         consignment: &RgbTransfer,
@@ -3893,11 +3897,12 @@ impl Wallet {
         vout: u32,
         asset_schema: AssetSchema,
         expected: Option<&ExpectedTransfer>,
+        safe_height: Option<NonZeroU32>,
     ) -> Result<(ValidTransfer, Vec<Assignment>), Error> {
         // validated as a refresh validates a received consignment, its claims (mint locks)
         // confirmed right away as there's no transfer to keep waiting for them
         debug!(self.logger(), "Validating consignment...");
-        let validation_config = self.received_validation_config(asset_schema, None);
+        let validation_config = self.received_validation_config(asset_schema, safe_height);
         let pending = validate_with_claims(
             consignment,
             ClaimResolution::Evm(self.evm_rpc_urls()),

@@ -9,6 +9,7 @@
 //! the [`ScriptTransfer`]. The received allocation is taken into the stash with
 //! [`Wallet::accept_transfer_pinned`], once the TX is confirmed.
 
+use super::online::{min_sender_retention_grace, sender_proxy_retention_grace};
 use super::rust_only::ExpectedTransfer;
 use super::*;
 
@@ -64,12 +65,14 @@ pub struct ScriptTransfer {
 pub enum ScriptReceive {
     /// No transfer to the invoice yet.
     Waiting,
-    /// The transfer doesn't pay what was asked for. It has been NACKed, unless a donation.
+    /// The transfer doesn't pay what was asked for. It has been NACKed (unless a donation) and
+    /// deleted from the proxy.
     Refused {
         /// Why it was refused.
         reason: String,
-        /// Whether the sender's TX doesn't depend on the ACK (it may be broadcast already).
-        donation: bool,
+        /// The base64-encoded consignment of a donation, whose TX doesn't depend on the ACK: if
+        /// it's out, this is the proof of what it has moved to the script.
+        donation: Option<String>,
     },
     /// A valid transfer, to be saved and then ACKed with [`Wallet::ack_script_transfer`].
     Received(Box<ScriptTransfer>),
@@ -77,7 +80,7 @@ pub enum ScriptReceive {
 
 struct RefusedTransfer {
     reason: String,
-    donation: bool,
+    donation: Option<String>,
 }
 
 /// Whether the error is about the transfer itself, so that checking it again can't succeed.
@@ -88,6 +91,8 @@ fn refuses_transfer(error: &Error) -> bool {
             | Error::ConsignmentRejected { .. }
             | Error::UnexpectedTransfer { .. }
             | Error::UnsupportedSchema { .. }
+            | Error::UnknownRgbSchema { .. }
+            | Error::MintLockExpired { .. }
     )
 }
 
@@ -217,7 +222,8 @@ impl Wallet {
     /// It has to pay the script exactly `expected`, on a single output holding at least
     /// `min_amount_sat`. One that doesn't is refused: NACKed and deleted from the proxy, so that
     /// the invoice can still be paid. A transfer that can't be checked now (e.g. the indexer is
-    /// unreachable) is left there and the error returned.
+    /// unreachable), or whose history doesn't have `min_confirmations` yet
+    /// ([`Error::UnsafeTransferHistory`]), is left there and the error returned.
     ///
     /// <div class="warning">This method is meant for special usage on HTLC outpoints</div>
     pub fn fetch_script_transfer(
@@ -226,6 +232,7 @@ impl Wallet {
         invoice: &ScriptInvoice,
         expected: &ExpectedTransfer,
         min_amount_sat: u64,
+        min_confirmations: u8,
     ) -> Result<ScriptReceive, Error> {
         self.check_online(online)?;
         let public_key = ed25519_from_seed(&invoice.secret_key)
@@ -242,6 +249,7 @@ impl Wallet {
                 invoice,
                 expected,
                 min_amount_sat,
+                min_confirmations,
                 &proxy_url,
                 &transfer_id,
                 &posted,
@@ -254,28 +262,27 @@ impl Wallet {
                 self.logger(),
                 "Refusing transfer {transfer_id} to a script invoice: {}", refused.reason
             );
-            // the consignment of a donation is the only proof of what its TX has moved already
-            if !refused.donation {
-                if let Ok(sender_proxy) =
+            // the TX of a donation may be out already: a NACK would have its sender fail it
+            if refused.donation.is_none()
+                && let Ok(sender_proxy) =
                     self.convert_transport_endpoint_url(&posted.sender_transport_endpoint)
-                    && let Err(e) = self.sign_and_post_ack(
-                        &sender_proxy,
-                        &transfer_id,
-                        false,
-                        &posted.consignment_hash,
-                        &invoice.secret_key,
-                    )
-                {
-                    warn!(self.logger(), "Failed to post NACK: {e}");
-                }
-                Self::release_transfer_data(
-                    self.logger(),
-                    &proxy_url,
+                && let Err(e) = self.sign_and_post_ack(
+                    &sender_proxy,
                     &transfer_id,
+                    false,
+                    &posted.consignment_hash,
                     &invoice.secret_key,
-                    true,
-                );
+                )
+            {
+                warn!(self.logger(), "Failed to post NACK: {e}");
             }
+            Self::release_transfer_data(
+                self.logger(),
+                &proxy_url,
+                &transfer_id,
+                &invoice.secret_key,
+                true,
+            );
             return Ok(ScriptReceive::Refused {
                 reason: refused.reason,
                 donation: refused.donation,
@@ -284,16 +291,18 @@ impl Wallet {
         Ok(ScriptReceive::Waiting)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_script_transfer(
         &self,
         invoice: &ScriptInvoice,
         expected: &ExpectedTransfer,
         min_amount_sat: u64,
+        min_confirmations: u8,
         proxy_url: &str,
         transfer_id: &str,
         posted: &GetConsignmentResponse,
     ) -> Result<Result<ScriptTransfer, RefusedTransfer>, Error> {
-        let mut donation = false;
+        let mut donation = None;
         macro_rules! refuse {
             ($($reason:tt)*) => {
                 return Ok(Err(RefusedTransfer { reason: format!($($reason)*), donation }))
@@ -339,7 +348,9 @@ impl Wallet {
                 refuse!("the consignment doesn't pay the script exactly once");
             };
             let tx = &payment.bundle.tx;
-            donation = Self::donation_signed_tx(tx).is_some();
+            donation = Self::donation_signed_tx(tx)
+                .is_some()
+                .then(|| general_purpose::STANDARD.encode(&bytes));
             let vout = payment
                 .payment_seal
                 .vout()
@@ -351,6 +362,14 @@ impl Wallet {
             refuse!("the output holds {amount_sat} sats, less than {min_amount_sat}");
         }
 
+        // a released TX has to stay available long enough for it to be retrieved
+        if donation.is_none()
+            && sender_proxy_retention_grace(&sender_proxy)? < min_sender_retention_grace()
+        {
+            refuse!("the sender's proxy doesn't keep a released TX long enough");
+        }
+
+        let safe_height = NonZeroU32::new(self.safe_height(min_confirmations)?);
         let checked = AssetSchema::try_from(consignment.schema_id()).and_then(|asset_schema| {
             self.check_schema_support(&asset_schema)?;
             Self::validate_expected_transfer_intent(&consignment, &asset_schema, expected)?;
@@ -360,6 +379,7 @@ impl Wallet {
                 vout,
                 asset_schema,
                 Some(expected),
+                safe_height,
             )
         });
         match checked {
@@ -374,7 +394,7 @@ impl Wallet {
             vout,
             blinding,
             amount_sat,
-            donation,
+            donation: donation.is_some(),
             proxy_url: proxy_url.to_string(),
             transfer_id: transfer_id.to_string(),
             sender_proxy,

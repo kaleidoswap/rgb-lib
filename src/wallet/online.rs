@@ -226,7 +226,7 @@ fn incoming_expired(batch_transfer: &DbBatchTransfer, now: i64) -> bool {
 /// The retention grace advertised by a sender proxy (`retention_grace_secs`), i.e. how long
 /// after an operation expiration it keeps a released signed TX available to the recipients. A
 /// proxy not advertising it is considered to grant none.
-fn sender_proxy_retention_grace(proxy_url: &str) -> Result<u32, Error> {
+pub(crate) fn sender_proxy_retention_grace(proxy_url: &str) -> Result<u32, Error> {
     #[cfg(test)]
     if let Some(grace) = mock_retention_grace() {
         return Ok(grace);
@@ -242,7 +242,7 @@ fn sender_proxy_retention_grace(proxy_url: &str) -> Result<u32, Error> {
 }
 
 /// The minimum sender proxy retention grace a recipient requires to ACK a transfer.
-fn min_sender_retention_grace() -> u32 {
+pub(crate) fn min_sender_retention_grace() -> u32 {
     #[cfg(test)]
     if let Some(grace) = mock_min_retention_grace() {
         return grace;

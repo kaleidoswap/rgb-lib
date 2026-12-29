@@ -89,7 +89,13 @@ impl Setup {
     fn fetch(&self) -> ScriptReceive {
         self.receiver
             .wallet
-            .fetch_script_transfer(self.receiver.online, &self.invoice, &self.expected, MIN_SAT)
+            .fetch_script_transfer(
+                self.receiver.online,
+                &self.invoice,
+                &self.expected,
+                MIN_SAT,
+                MIN_CONFIRMATIONS,
+            )
             .unwrap()
     }
 
@@ -202,13 +208,7 @@ fn wrong_payments_are_refused_before_they_move() {
     ] {
         let txid = s.pay(amount, amount_sat, false);
         let refused = s.fetch();
-        assert_matches!(
-            refused,
-            ScriptReceive::Refused {
-                donation: false,
-                ..
-            }
-        );
+        assert_matches!(refused, ScriptReceive::Refused { donation: None, .. });
         assert_eq!(s.fetch(), ScriptReceive::Waiting);
         s.sender.refresh_all();
         assert!(
@@ -245,14 +245,77 @@ fn donation() {
 
 #[test]
 #[parallel]
-fn wrong_donation_is_kept_on_the_proxy() {
+fn wrong_donation_is_handed_over() {
     initialize();
     let mut s = setup();
 
-    s.pay(AMOUNT_SMALL - 1, MIN_SAT, true);
-    for _ in 0..2 {
-        assert_matches!(s.fetch(), ScriptReceive::Refused { donation: true, .. });
-    }
+    let txid = s.pay(AMOUNT_SMALL - 1, MIN_SAT, true);
+    let ScriptReceive::Refused {
+        donation: Some(consignment),
+        ..
+    } = s.fetch()
+    else {
+        panic!("expected a refused donation");
+    };
+    ReceivedConsignment::from_base64(&consignment, txid, 1).unwrap();
+    // it doesn't hold the invoice
+    assert_eq!(s.fetch(), ScriptReceive::Waiting);
+    mine(false);
+    s.sender.refresh_all();
+    s.pay(AMOUNT_SMALL, MIN_SAT, false);
+    s.received();
+}
+
+#[test]
+#[parallel]
+fn short_retention_grace_is_refused() {
+    initialize();
+    let mut s = setup();
+
+    let txid = s.pay(AMOUNT_SMALL, MIN_SAT, false);
+    MOCK_MIN_RETENTION_GRACE.replace(Some(u32::MAX));
+    let refused = s.fetch();
+    MOCK_MIN_RETENTION_GRACE.replace(None);
+    assert_matches!(refused, ScriptReceive::Refused { donation: None, .. });
+    assert!(!s.broadcast(&txid));
+}
+
+#[test]
+#[parallel]
+fn unsafe_history_is_not_acked() {
+    initialize();
+    let mut s = setup();
+
+    // spend an allocation whose witness TX is in the history of the payment
+    let first = s.pay(AMOUNT_SMALL, MIN_SAT, false);
+    let transfer = s.received();
+    assert!(s.ack(&transfer));
+    s.sender.refresh_all();
+    mine_tx(&first);
+    s.sender.refresh_all();
+    s.invoice = s
+        .receiver
+        .wallet
+        .script_invoice(
+            s.receiver.online,
+            foreign_script(),
+            &s.expected,
+            default_rcv_expiration(),
+            TRANSPORT_ENDPOINTS.clone(),
+        )
+        .unwrap();
+    s.pay(AMOUNT_SMALL, MIN_SAT, false);
+
+    let deep = s.receiver.wallet.fetch_script_transfer(
+        s.receiver.online,
+        &s.invoice,
+        &s.expected,
+        MIN_SAT,
+        u8::MAX,
+    );
+    assert_matches!(deep, Err(Error::UnsafeTransferHistory { details }) if details.contains(&first));
+    // it's not refused, only not safe yet
+    s.received();
 }
 
 #[test]
