@@ -432,6 +432,21 @@ dictionary PsbtOpPrepareResult {
   string colored_psbt;
   // Wallet-relative directory with fascia, colored.psbt, consignments/, foreign_inputs.json, meta.json
   string operation_dir;
+  sequence<PsbtOpAllocation> allocations;
+};
+
+// Read back from the committed fascia, not from the ColoringInfo.
+dictionary PsbtOpAllocation {
+  string asset_id;
+  u32? vout;
+  Assignment assignment;
+};
+
+[Enum]
+interface PsbtOpExpiry {
+  Default();
+  At(u64 timestamp);
+  Never();
 };
 
 dictionary PsbtOperation {
@@ -441,6 +456,7 @@ dictionary PsbtOperation {
   PsbtOperationStatus status;
   PsbtBroadcastState broadcast;
   string txid;
+  sequence<PsbtOpAllocation> allocations;
 };
 
 dictionary OutpointAssignments {
@@ -1470,6 +1486,12 @@ interface Wallet {
     string psbt, ColoringInfo coloring_info, sequence<Outpoint> input_outpoints,
     u8 min_confirmations, u64? expiration_timestamp);
 
+  // Never: only the caller ends the operation, with psbt_op_apply or psbt_op_abort.
+  [Throws=RgbLibError]
+  PsbtOpPrepareResult psbt_op_prepare_with_expiry(
+    string psbt, ColoringInfo coloring_info, sequence<Outpoint> input_outpoints,
+    u8 min_confirmations, PsbtOpExpiry expiry);
+
   [Throws=RgbLibError]
   void psbt_op_apply(Online online, string operation_id);
 
@@ -1484,6 +1506,22 @@ interface Wallet {
 
   [Throws=RgbLibError]
   PsbtOperation psbt_op_by_txid(string txid);
+
+  [Throws=RgbLibError]
+  sequence<PsbtOperation> psbt_ops_spending(Outpoint outpoint);
+
+  // Settle the wallet's own receive an applied operation pays.
+  [Throws=RgbLibError]
+  record<i32, RefreshedTransfer> psbt_op_provide_receive_consignment(
+    Online online, string operation_id, string asset_id);
+
+  // Register the asset of an accepted consignment, needed before coloring a spend of it.
+  [Throws=RgbLibError]
+  void save_new_asset(Online online, sequence<u8> consignment, string txid);
+
+  // The consignment this wallet wrote when it sent asset_id in txid.
+  [Throws=RgbLibError]
+  sequence<u8> get_send_consignment(string asset_id, string txid);
 
   [Throws=RgbLibError]
   sequence<OutpointAssignments> contract_assignments_for_outpoints(

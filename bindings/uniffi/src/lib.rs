@@ -324,6 +324,52 @@ pub struct PsbtOpPrepareResult {
     pub operation_id: String,
     pub colored_psbt: String,
     pub operation_dir: String,
+    pub allocations: Vec<PsbtOpAllocation>,
+}
+
+impl From<rgb_lib::wallet::rust_only::PsbtOpPrepareResult> for PsbtOpPrepareResult {
+    fn from(r: rgb_lib::wallet::rust_only::PsbtOpPrepareResult) -> Self {
+        Self {
+            operation_id: r.operation_id,
+            colored_psbt: r.colored_psbt,
+            operation_dir: r.operation_dir,
+            allocations: r.allocations.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// One assignment of an operation, read back from its committed fascia.
+pub struct PsbtOpAllocation {
+    pub asset_id: String,
+    pub vout: Option<u32>,
+    pub assignment: Assignment,
+}
+
+impl From<rgb_lib::wallet::rust_only::PsbtOpAllocation> for PsbtOpAllocation {
+    fn from(a: rgb_lib::wallet::rust_only::PsbtOpAllocation) -> Self {
+        Self {
+            asset_id: a.asset_id,
+            vout: a.vout,
+            assignment: a.assignment.into(),
+        }
+    }
+}
+
+/// When a prepared operation may be failed by the expiry sweep.
+pub enum PsbtOpExpiry {
+    Default,
+    At { timestamp: u64 },
+    Never,
+}
+
+impl From<PsbtOpExpiry> for rgb_lib::wallet::rust_only::PsbtOpExpiry {
+    fn from(e: PsbtOpExpiry) -> Self {
+        match e {
+            PsbtOpExpiry::Default => Self::Default,
+            PsbtOpExpiry::At { timestamp } => Self::At(timestamp),
+            PsbtOpExpiry::Never => Self::Never,
+        }
+    }
 }
 
 /// Recovered HTLC operation (lookup by witness txid).
@@ -334,6 +380,7 @@ pub struct PsbtOperation {
     pub status: PsbtOperationStatus,
     pub broadcast: PsbtBroadcastState,
     pub txid: String,
+    pub allocations: Vec<PsbtOpAllocation>,
 }
 
 impl From<rgb_lib::wallet::rust_only::PsbtOperation> for PsbtOperation {
@@ -345,6 +392,7 @@ impl From<rgb_lib::wallet::rust_only::PsbtOperation> for PsbtOperation {
             status: op.status.into(),
             broadcast: op.broadcast.into(),
             txid: op.txid,
+            allocations: op.allocations.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -1983,18 +2031,39 @@ impl Wallet {
         let mut psbt = Psbt::from_str(&psbt)?;
         let coloring = to_rgb_coloring_info(coloring_info)?;
         let input_outpoints = to_bitcoin_outpoints(input_outpoints)?;
-        let result = self._get_wallet().psbt_op_prepare(
-            &mut psbt,
-            coloring,
-            input_outpoints,
-            min_confirmations,
-            expiration_timestamp,
-        )?;
-        Ok(PsbtOpPrepareResult {
-            operation_id: result.operation_id,
-            colored_psbt: result.colored_psbt,
-            operation_dir: result.operation_dir,
-        })
+        Ok(self
+            ._get_wallet()
+            .psbt_op_prepare(
+                &mut psbt,
+                coloring,
+                input_outpoints,
+                min_confirmations,
+                expiration_timestamp,
+            )?
+            .into())
+    }
+
+    fn psbt_op_prepare_with_expiry(
+        &self,
+        psbt: String,
+        coloring_info: ColoringInfo,
+        input_outpoints: Vec<Outpoint>,
+        min_confirmations: u8,
+        expiry: PsbtOpExpiry,
+    ) -> Result<PsbtOpPrepareResult, RgbLibError> {
+        let mut psbt = Psbt::from_str(&psbt)?;
+        let coloring = to_rgb_coloring_info(coloring_info)?;
+        let input_outpoints = to_bitcoin_outpoints(input_outpoints)?;
+        Ok(self
+            ._get_wallet()
+            .psbt_op_prepare_with_expiry(
+                &mut psbt,
+                coloring,
+                input_outpoints,
+                min_confirmations,
+                expiry.into(),
+            )?
+            .into())
     }
 
     fn psbt_op_apply(&self, online: Online, operation_id: String) -> Result<(), RgbLibError> {
@@ -2015,6 +2084,48 @@ impl Wallet {
 
     fn psbt_op_by_txid(&self, txid: String) -> Result<PsbtOperation, RgbLibError> {
         Ok(self._get_wallet().psbt_op_by_txid(&txid)?.into())
+    }
+
+    fn psbt_ops_spending(&self, outpoint: Outpoint) -> Result<Vec<PsbtOperation>, RgbLibError> {
+        Ok(self
+            ._get_wallet()
+            .psbt_ops_spending(outpoint)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    fn psbt_op_provide_receive_consignment(
+        &self,
+        online: Online,
+        operation_id: String,
+        asset_id: String,
+    ) -> Result<HashMap<i32, RefreshedTransfer>, RgbLibError> {
+        self._get_wallet()
+            .psbt_op_provide_receive_consignment(online, &operation_id, &asset_id)
+    }
+
+    fn save_new_asset(
+        &self,
+        online: Online,
+        consignment: Vec<u8>,
+        txid: String,
+    ) -> Result<(), RgbLibError> {
+        let transfer =
+            RgbTransfer::load(&consignment[..]).map_err(|_| RgbLibError::InvalidConsignment)?;
+        self._get_wallet().save_new_asset(online, transfer, txid)
+    }
+
+    fn get_send_consignment(&self, asset_id: String, txid: String) -> Result<Vec<u8>, RgbLibError> {
+        let asset_id = contract_id_from_asset_id(&asset_id)?.to_string();
+        // the txid becomes a path component
+        let txid = Txid::from_str(&txid).map_err(|_| RgbLibError::InvalidTxid)?;
+        let path = self
+            ._get_wallet()
+            .get_send_consignment_path(&asset_id, &txid.to_string());
+        std::fs::read(path).map_err(|e| RgbLibError::IO {
+            details: e.to_string(),
+        })
     }
 
     fn contract_assignments_for_outpoints(
