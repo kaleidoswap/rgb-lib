@@ -2070,6 +2070,10 @@ pub struct OnchainSwapRequest {
     pub taker_rgb_blinding: Option<u64>,
     /// Taker change script pubkey (colored keychain only when it carries RGB change)
     pub taker_change_script_pubkey_hex: String,
+    /// Taker vanilla script pubkey for the sats its RGB change doesn't need, set only when the
+    /// change carries RGB
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taker_btc_change_script_pubkey_hex: Option<String>,
 }
 
 /// A maker-created proposal containing the coordinated PSBT.

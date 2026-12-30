@@ -4299,6 +4299,7 @@ pub(crate) fn swap_append_side_change(
     rgb_output_sat: u64,
     fee_sat: u64,
     change_script_hex: &str,
+    btc_change_script_hex: Option<&str>,
 ) -> Result<(), Error> {
     let input_total = swap_selected_inputs_total(inputs);
     let required = swap_side_btc_payment(gives)
@@ -4322,10 +4323,24 @@ pub(crate) fn swap_append_side_change(
     if change < script_pubkey.minimal_non_dust().to_sat() {
         return Ok(());
     }
+    let mut btc_change = None;
+    if let Some(script_hex) = btc_change_script_hex {
+        let btc_script_pubkey = swap_parse_script(script_hex)?;
+        let kept = std::cmp::max(rgb_output_sat, script_pubkey.minimal_non_dust().to_sat());
+        let rest = change.saturating_sub(kept);
+        if rest >= btc_script_pubkey.minimal_non_dust().to_sat() {
+            btc_change = Some(TxOut {
+                value: BdkAmount::from_sat(rest),
+                script_pubkey: btc_script_pubkey,
+            });
+        }
+    }
+    let rest = btc_change.as_ref().map_or(0, |o| o.value.to_sat());
     outputs.push(TxOut {
-        value: BdkAmount::from_sat(change),
+        value: BdkAmount::from_sat(change - rest),
         script_pubkey,
     });
+    outputs.extend(btc_change);
     Ok(())
 }
 
@@ -4430,6 +4445,7 @@ pub(crate) fn swap_build_psbt(
         offer.rgb_output_sat,
         maker_fee_sat,
         &proposal.maker_change_script_pubkey_hex,
+        None,
     )?;
     swap_append_side_change(
         &mut outputs,
@@ -4439,6 +4455,10 @@ pub(crate) fn swap_build_psbt(
         offer.rgb_output_sat,
         taker_fee_sat,
         &proposal.request.taker_change_script_pubkey_hex,
+        proposal
+            .request
+            .taker_btc_change_script_pubkey_hex
+            .as_deref(),
     )?;
 
     let lock_time = LockTime::from_height(proposal.lock_time)
@@ -5041,6 +5061,7 @@ mod swap_unit_tests {
                 taker_rgb_script_pubkey_hex: Some("51".to_string()),
                 taker_rgb_blinding: Some(2),
                 taker_change_script_pubkey_hex: "51".to_string(),
+                taker_btc_change_script_pubkey_hex: None,
             },
             maker_inputs: vec![swap_input(
                 "2222222222222222222222222222222222222222222222222222222222222222",
@@ -5069,6 +5090,44 @@ mod swap_unit_tests {
         let mut proposal = rgb_rgb_proposal();
         proposal.request.taker_inputs[0].amount_sat = 1_000;
         assert!(swap_tx_fee(&proposal).is_err());
+    }
+
+    #[test]
+    fn btc_change_is_split_from_rgb_change() {
+        // the taker's change is its input less the RGB output (1_000) and the fee (100)
+        let change = |input_sat, btc_script: Option<&str>| {
+            let mut proposal = rgb_rgb_proposal();
+            proposal.request.taker_inputs[0].amount_sat = input_sat;
+            proposal.request.taker_btc_change_script_pubkey_hex = btc_script.map(str::to_string);
+            let (psbt, _, _) = swap_build_psbt(&proposal).unwrap();
+            assert_eq!(swap_tx_fee(&proposal).unwrap(), 100);
+            psbt.unsigned_tx
+                .output
+                .iter()
+                .skip(3)
+                .map(|o| (o.value.to_sat(), o.script_pubkey.to_hex_string()))
+                .collect::<Vec<_>>()
+        };
+        let out = |sat, script: &str| (sat, script.to_string());
+        assert_eq!(change(51_100, None), vec![out(50_000, "51")]);
+        assert_eq!(
+            change(51_100, Some("52")),
+            vec![out(1_000, "51"), out(49_000, "52")]
+        );
+        // too little for a second output stays together
+        assert_eq!(change(2_150, Some("52")), vec![out(1_050, "51")]);
+        assert_eq!(change(1_900, Some("52")), vec![out(800, "51")]);
+    }
+
+    #[test]
+    fn request_without_btc_change_keeps_its_wire_format() {
+        let request = rgb_rgb_proposal().request;
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(!json.contains("btc_change") && !json.contains("BtcChange"));
+        assert_eq!(
+            serde_json::from_str::<OnchainSwapRequest>(&json).unwrap(),
+            request
+        );
     }
 
     #[test]
@@ -5207,6 +5266,7 @@ mod swap_unit_tests {
                 rgb_output_sat,
                 fee_sat,
                 &p2tr,
+                None,
             )
             .unwrap();
             outputs.iter().map(|o| o.value.to_sat()).collect::<Vec<_>>()
@@ -5227,6 +5287,7 @@ mod swap_unit_tests {
             rgb_output_sat,
             fee_sat,
             &p2tr,
+            None,
         );
         assert!(matches!(result, Err(Error::InsufficientBitcoins { .. })));
     }
