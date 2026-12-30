@@ -412,6 +412,11 @@ fn save_rgb_transfer(transfer: &RgbTransfer) -> Result<Vec<u8>, RgbLibError> {
     Ok(buf)
 }
 
+/// The inverse of `save_rgb_transfer`: the consignment bytes an accept call returned.
+fn load_rgb_transfer(bytes: &[u8]) -> Result<RgbTransfer, RgbLibError> {
+    RgbTransfer::load(bytes).map_err(|_| RgbLibError::InvalidConsignment)
+}
+
 pub struct ValidationOptions {
     pub bitcoin_network: BitcoinNetwork,
     pub offchain_txid: Option<String>,
@@ -2017,6 +2022,25 @@ impl Wallet {
         Ok(self._get_wallet().psbt_op_by_txid(&txid)?.into())
     }
 
+    fn psbt_ops_spending(&self, outpoint: Outpoint) -> Result<Vec<PsbtOperation>, RgbLibError> {
+        Ok(self
+            ._get_wallet()
+            .psbt_ops_spending(outpoint)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    fn psbt_op_provide_receive_consignment(
+        &self,
+        online: Online,
+        operation_id: String,
+        asset_id: String,
+    ) -> Result<HashMap<i32, RefreshedTransfer>, RgbLibError> {
+        self._get_wallet()
+            .psbt_op_provide_receive_consignment(online, &operation_id, &asset_id)
+    }
+
     fn contract_assignments_for_outpoints(
         &self,
         asset_id: String,
@@ -2061,6 +2085,17 @@ impl Wallet {
             consignment: save_rgb_transfer(&transfer)?,
             assignments: assignments.into_iter().map(Into::into).collect(),
         })
+    }
+
+    fn save_new_asset(
+        &self,
+        online: Online,
+        consignment: Vec<u8>,
+        offchain_txid: String,
+    ) -> Result<(), RgbLibError> {
+        let consignment = load_rgb_transfer(&consignment)?;
+        self._get_wallet()
+            .save_new_asset(online, consignment, offchain_txid)
     }
 
     fn finalize_psbt(&self, signed_psbt: String) -> Result<String, RgbLibError> {

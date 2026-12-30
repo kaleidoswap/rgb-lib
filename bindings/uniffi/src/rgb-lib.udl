@@ -1485,6 +1485,18 @@ interface Wallet {
   [Throws=RgbLibError]
   PsbtOperation psbt_op_by_txid(string txid);
 
+  // Every HTLC operation whose colored PSBT spends `outpoint`, in any status, oldest first.
+  // An unreadable stored PSBT is an error: skipping it could hide an operation spending the outpoint.
+  [Throws=RgbLibError]
+  sequence<PsbtOperation> psbt_ops_spending(Outpoint outpoint);
+
+  // Hands the consignment an APPLIED operation produced for asset_id to the wallet's pending
+  // receive it pays (e.g. the witness receive a claim spends to), as
+  // provide_out_of_band_consignment would. Errors when no pending receive matches.
+  [Throws=RgbLibError]
+  record<i32, RefreshedTransfer> psbt_op_provide_receive_consignment(
+    Online online, string operation_id, string asset_id);
+
   [Throws=RgbLibError]
   sequence<OutpointAssignments> contract_assignments_for_outpoints(
     string asset_id, sequence<Outpoint> outpoints);
@@ -1503,6 +1515,13 @@ interface Wallet {
     u64 blinding,
     u8 min_confirmations,
     ExpectedTransfer expected);
+
+  // Imports the contract of an accepted consignment into the wallet (stock and DB), for a wallet
+  // that never held the asset. `consignment` is AcceptTransferResult.consignment, unchanged;
+  // accept_htlc_consignment does not save the asset, and a spend of the received allocation
+  // cannot be colored before this.
+  [Throws=RgbLibError]
+  void save_new_asset(Online online, sequence<u8> consignment, string offchain_txid);
 
   [Throws=RgbLibError]
   string finalize_psbt(string signed_psbt);
