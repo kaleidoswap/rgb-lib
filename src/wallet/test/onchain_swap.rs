@@ -1360,14 +1360,15 @@ fn default_utxo_partial_sale_colors_change_with_smallest_top_up() {
         KeychainKind::External,
         "RGB change needs a colored change"
     );
+    let rgb_output_sat = request.offer.rgb_output_sat;
     swap_from_request(&mut maker, maker_online, &mut taker, taker_online, request);
     refresh_settled(&mut maker, maker_online);
     refresh_settled(&mut taker, taker_online);
     assert_settled_balance(&taker, &asset_id, SWAP_RGB_AMOUNT - PARTIAL);
     assert_settled_balance(&maker, &asset_id, PARTIAL);
 
-    // the change carries the RGB change and only the leftover of the small coin
-    let change_sat = colored_input_sat + SMALL_COIN - SWAP_FEE;
+    // the RGB change keeps an RGB output's worth of sats, the leftover of the small coin is plain
+    let btc_change_sat = colored_input_sat + SMALL_COIN - SWAP_FEE - rgb_output_sat;
     let unspents = taker
         .list_unspents(Some(taker_online), false, false)
         .unwrap();
@@ -1380,16 +1381,135 @@ fn default_utxo_partial_sale_colors_change_with_smallest_top_up() {
         })
         .expect("the RGB change sits on a colored UTXO");
     assert!(change.utxo.colorable);
-    assert_eq!(change.utxo.btc_amount, change_sat);
+    assert_eq!(change.utxo.btc_amount, rgb_output_sat);
     let after = taker.get_btc_balance(Some(taker_online), false).unwrap();
     assert_eq!(
         after.colored.settled,
-        before.colored.settled - colored_input_sat + change_sat
+        before.colored.settled - colored_input_sat + rgb_output_sat
     );
     assert_eq!(
         after.vanilla.settled,
-        before.vanilla.settled - SMALL_COIN + SWAP_BTC_PRICE
+        before.vanilla.settled - SMALL_COIN + SWAP_BTC_PRICE + btc_change_sat
     );
+}
+
+/// The RGB change keeps an RGB output's worth of sats and the rest of the top-up comes back as plain
+/// BTC.
+#[test]
+#[parallel]
+fn partial_sale_splits_btc_from_rgb_change() {
+    initialize();
+
+    const PARTIAL: u64 = 400;
+
+    let (mut maker, maker_online) = get_funded_noutxo_wallet(true, None);
+    let (mut taker, taker_online) = get_funded_noutxo_wallet(true, None);
+    let asset_id = issue_default_utxo_swap_asset(
+        &mut taker,
+        taker_online,
+        "SSPL",
+        "Swap Split Change",
+        SWAP_RGB_AMOUNT,
+    );
+    mine(false);
+    let before = taker.get_btc_balance(Some(taker_online), false).unwrap();
+    let offer = maker
+        .create_swap_offer(
+            btc(SWAP_BTC_PRICE),
+            rgb(&asset_id, PARTIAL),
+            SWAP_FEE,
+            None,
+            vec![],
+        )
+        .unwrap();
+    let rgb_output_sat = offer.rgb_output_sat;
+    let request = taker
+        .accept_swap_offer(taker_online, offer, 0, false, vec![])
+        .unwrap();
+    assert_eq!(
+        change_keychain(&taker, &request.taker_change_script_pubkey_hex),
+        KeychainKind::External
+    );
+    assert_eq!(
+        change_keychain(
+            &taker,
+            request
+                .taker_btc_change_script_pubkey_hex
+                .as_deref()
+                .unwrap()
+        ),
+        KeychainKind::Internal
+    );
+    let colored_input_sat = colored_input_sat(&mut taker, taker_online, &request.taker_inputs);
+    swap_from_request(&mut maker, maker_online, &mut taker, taker_online, request);
+    refresh_settled(&mut maker, maker_online);
+    refresh_settled(&mut taker, taker_online);
+    assert_settled_balance(&taker, &asset_id, SWAP_RGB_AMOUNT - PARTIAL);
+    assert_settled_balance(&maker, &asset_id, PARTIAL);
+    let after = taker.get_btc_balance(Some(taker_online), false).unwrap();
+    assert_eq!(
+        after.colored.settled,
+        before.colored.settled - colored_input_sat + rgb_output_sat
+    );
+    assert_eq!(
+        after.vanilla.settled + after.colored.settled,
+        before.vanilla.settled + before.colored.settled + SWAP_BTC_PRICE - SWAP_FEE
+    );
+
+    // the RGB change is spendable, and selling all of it needs no RGB change
+    let offer = maker
+        .create_swap_offer(
+            btc(SWAP_BTC_PRICE),
+            rgb(&asset_id, SWAP_RGB_AMOUNT - PARTIAL),
+            SWAP_FEE,
+            None,
+            vec![],
+        )
+        .unwrap();
+    let request = taker
+        .accept_swap_offer(taker_online, offer, 0, false, vec![])
+        .unwrap();
+    assert_eq!(request.taker_btc_change_script_pubkey_hex, None);
+    swap_from_request(&mut maker, maker_online, &mut taker, taker_online, request);
+    refresh_settled(&mut maker, maker_online);
+    assert_settled_balance(&maker, &asset_id, SWAP_RGB_AMOUNT);
+}
+
+/// A maker from before the split change builds another transaction, which the taker refuses before
+/// anything is signed.
+#[test]
+#[parallel]
+fn partial_sale_is_refused_with_an_outdated_maker() {
+    initialize();
+
+    let (mut maker, maker_online) = get_funded_noutxo_wallet(true, None);
+    let (mut taker, taker_online) = get_funded_noutxo_wallet(true, None);
+    let asset_id = issue_default_utxo_swap_asset(
+        &mut taker,
+        taker_online,
+        "SSOM",
+        "Swap Split Old Maker",
+        SWAP_RGB_AMOUNT,
+    );
+    let offer = maker
+        .create_swap_offer(
+            btc(SWAP_BTC_PRICE),
+            rgb(&asset_id, 400),
+            SWAP_FEE,
+            None,
+            vec![],
+        )
+        .unwrap();
+    let mut request = taker
+        .accept_swap_offer(taker_online, offer, 0, false, vec![])
+        .unwrap();
+    // what a maker that ignores the unknown field reads
+    request.taker_btc_change_script_pubkey_hex = None;
+    let proposal = maker
+        .accept_swap_request(maker_online, request, 0, false, vec![])
+        .unwrap();
+    let result = taker.complete_swap_proposal(taker_online, proposal, 0, false);
+    assert!(result.is_err(), "{result:?}");
 }
 
 /// A coin reserved by an unbroadcast `send_btc_begin` is never used to top up a swap.

@@ -1221,6 +1221,7 @@ dictionary OnchainSwapRequest {
   string? taker_rgb_script_pubkey_hex;
   u64? taker_rgb_blinding;
   string taker_change_script_pubkey_hex;
+  string? taker_btc_change_script_pubkey_hex;
 };
 
 [Remote]

@@ -2162,6 +2162,17 @@ impl Wallet {
             .get_new_addresses(taker_change_keychain, 1)?
             .script_pubkey()
             .to_hex_string();
+        // and then the sats it doesn't need go to a vanilla output, spendable as plain BTC
+        let taker_btc_change_script_pubkey_hex = if taker_change_keychain == KeychainKind::External
+        {
+            Some(
+                self.get_new_addresses(KeychainKind::Internal, 1)?
+                    .script_pubkey()
+                    .to_hex_string(),
+            )
+        } else {
+            None
+        };
         let request = OnchainSwapRequest {
             offer,
             taker_inputs,
@@ -2170,6 +2181,7 @@ impl Wallet {
             taker_rgb_script_pubkey_hex,
             taker_rgb_blinding,
             taker_change_script_pubkey_hex,
+            taker_btc_change_script_pubkey_hex,
         };
         swap_save_state(
             self.wallet_dir(),
