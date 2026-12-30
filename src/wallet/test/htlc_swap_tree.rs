@@ -1699,6 +1699,8 @@ fn script_payment_success() {
     // any wallet that can receive an RGB asset takes it from here
     recipient.wait_for_refresh(None);
     assert_eq!(ack(&maker), ScriptPaymentAck::Acked);
+    let (_, posted) = maker.wallet.psbt_op_posted(&op).unwrap();
+    assert!(posted.unwrap().released);
     assert_eq!(
         maker
             .wallet
@@ -2001,4 +2003,266 @@ fn script_payment_expired() {
     );
     maker.wallet.psbt_op_abort(online, &op).unwrap();
     MOCK_CLOCK_SKEW_MARGIN.replace(None);
+}
+
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn script_payment_rejects_recreated_or_modified_blinding() {
+    initialize();
+    let mut sender = get_funded_party!();
+    let mut maker = funded_party_with_fee_utxos();
+    let mut recipient = get_empty_party!();
+    let locked = lock_in_htlc(&mut sender, None);
+    accept_htlc_lock(&mut maker, &locked);
+    let invoice = recipient.witness_receive().invoice;
+    let (a, op, tx) = prepare_script_payment(&mut maker, &locked, &invoice);
+    let b = maker
+        .wallet
+        .script_payment(
+            &invoice,
+            &expected_nia(&locked.asset_id, LOCK_AMOUNT),
+            a.expiration_timestamp,
+            &TRANSPORT_ENDPOINTS,
+        )
+        .unwrap();
+    assert_eq!(a.recipient_id, b.recipient_id);
+    assert_ne!(a.blinding, b.blinding);
+    let online = maker.party_online();
+    let mut modified = a.clone();
+    modified.blinding = b.blinding;
+    for payment in [b, modified] {
+        let result = maker
+            .wallet
+            .post_script_payment(online, &payment, &op, &tx, &PROXY_ENDPOINT);
+        assert_matches!(result, Err(Error::InvalidColoringInfo { .. }));
+    }
+    // Both checks must precede registration at the sender proxy.
+    assert!(maker.wallet.psbt_op_posted(&op).unwrap().1.is_none());
+    maker.wallet.psbt_op_abort(online, &op).unwrap();
+}
+
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn script_payment_backup() {
+    initialize();
+    let mut sender = get_funded_party!();
+    let mut maker = funded_party_with_fee_utxos();
+    let mut recipient = get_empty_party!();
+    let locked = lock_in_htlc(&mut sender, None);
+    accept_htlc_lock(&mut maker, &locked);
+    let invoice = recipient.witness_receive().invoice;
+    let (payment, op, tx) = prepare_script_payment(&mut maker, &locked, &invoice);
+    let mut wallet_data = maker.get_wallet_data();
+    let keys = maker.get_keys();
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = |name: &str| {
+        let path = tmp.path().join(name);
+        maker
+            .wallet
+            .backup_customize(
+                path.to_str().unwrap(),
+                PASSWORD,
+                Some(ScryptParams::new(Some(1), Some(1), Some(1))),
+            )
+            .unwrap();
+        assert!(!maker.wallet.backup_info().unwrap());
+        path
+    };
+    backup("prepared");
+    let online = maker.party_online();
+    maker
+        .wallet
+        .post_script_payment(online, &payment, &op, &tx, &PROXY_ENDPOINT)
+        .unwrap();
+    assert!(maker.wallet.backup_info().unwrap());
+    let latest = backup("posted");
+    wallet_data.data_dir = tmp.path().join("recovered").to_string_lossy().into_owned();
+    restore_backup(latest.to_str().unwrap(), PASSWORD, &wallet_data.data_dir).unwrap();
+    let mut restored = Wallet::new(wallet_data, keys).unwrap();
+    let online = restored.go_online(test_go_online_options(None)).unwrap();
+    assert_matches!(
+        restored.psbt_op_abort(online, &op),
+        Err(Error::InvalidPsbtOperationStatus { .. })
+    );
+    assert_eq!(
+        restored
+            .revoke_script_payment(online, &payment, &op, &PROXY_ENDPOINT)
+            .unwrap(),
+        ScriptPaymentRevocation::Revoked
+    );
+    assert!(restored.backup_info().unwrap());
+    restored.psbt_op_abort(online, &op).unwrap();
+}
+
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn script_payment_rejects_out_of_range_expiry() {
+    initialize();
+    let mut sender = get_funded_party!();
+    let mut maker = funded_party_with_fee_utxos();
+    let mut recipient = get_empty_party!();
+    let locked = lock_in_htlc(&mut sender, None);
+    accept_htlc_lock(&mut maker, &locked);
+    let invoice = recipient.witness_receive().invoice;
+    let payment = maker
+        .wallet
+        .script_payment(
+            &invoice,
+            &expected_nia(&locked.asset_id, LOCK_AMOUNT),
+            default_send_expiration(),
+            &TRANSPORT_ENDPOINTS,
+        )
+        .unwrap();
+    let dest = payment.script_pubkey().unwrap();
+    let mut psbt = build_htlc_spend(&mut maker, &locked, HtlcPath::KeyPath, dest.clone(), true);
+    let vout = dest_vout(&psbt, &dest);
+    let original = psbt.clone();
+    let result = maker.wallet.psbt_op_prepare_with_expiry(
+        &mut psbt,
+        coloring_info_for(&locked.asset_id, vout, LOCK_AMOUNT, payment.blinding),
+        vec![locked.outpoint],
+        MIN_CONFIRMATIONS,
+        PsbtOpExpiry::At(u64::MAX),
+    );
+    assert_matches!(result, Err(Error::InvalidExpiration));
+    assert_eq!(psbt, original);
+    assert!(
+        maker
+            .wallet
+            .psbt_ops_spending(locked.outpoint.into())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[cfg(feature = "electrum")]
+#[test]
+#[serial]
+fn script_payment_released_then_expired() {
+    initialize();
+    let mut sender = get_funded_party!();
+    let mut maker = funded_party_with_fee_utxos();
+    let mut recipient = get_empty_party!();
+    let locked = lock_in_htlc(&mut sender, None);
+    accept_htlc_lock(&mut maker, &locked);
+    let receive = recipient.witness_receive();
+    MOCK_CLOCK_SKEW_MARGIN.replace(Some(0));
+    MOCK_RETENTION_GRACE.replace(Some(0));
+    // Simulate the end of proxy retention without waiting for the normal grace period.
+    let expiry = (now().unix_timestamp() + 16) as u64;
+    let (mut payment, op, tx) =
+        prepare_script_payment_expiring(&mut maker, &locked, &receive.invoice, expiry);
+    payment.expiration_timestamp = expiry - 1;
+    let online = maker.party_online();
+    maker
+        .wallet
+        .post_script_payment(online, &payment, &op, &tx, &PROXY_ENDPOINT)
+        .unwrap();
+    let consignment = maker
+        .wallet
+        .psbt_op_consignment(&op, &locked.asset_id)
+        .unwrap();
+    let id = payment.transfer_id();
+    let sig = recipient.sign_proxy_ack(
+        &receive.recipient_id,
+        &id,
+        true,
+        &hex::encode(sha256_digest(&consignment)),
+    );
+    // Acknowledge and obtain the TX. Hold it instead of immediately broadcasting.
+    let response = get_proxy_client(None).post_ack(&id, true, &sig).unwrap();
+    assert!(response.result.unwrap().signed_tx.is_some());
+    assert_eq!(
+        maker
+            .wallet
+            .revoke_script_payment(online, &payment, &op, &PROXY_ENDPOINT)
+            .unwrap(),
+        ScriptPaymentRevocation::Released
+    );
+    let (_, posted) = maker.wallet.psbt_op_posted(&op).unwrap();
+    assert!(posted.unwrap().released);
+    while now().unix_timestamp() <= expiry as i64 {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let txid = tx.compute_txid().to_string();
+    let batch = maker.db_batch_transfers_filtered(&txid)[0].idx;
+    assert!(!maker.fail_transfers_all());
+    assert_matches!(
+        maker.fail_transfers(Some(batch), false, true),
+        Err(Error::CannotFailBatchTransfer)
+    );
+    assert_matches!(
+        maker.wallet.psbt_op_abort(online, &op),
+        Err(Error::InvalidPsbtOperationStatus { .. })
+    );
+    assert_eq!(
+        maker.wallet.psbt_op_reconcile(&op).unwrap(),
+        PsbtOperationStatus::Prepared
+    );
+    // Expiration did not invalidate the copy already handed to the recipient.
+    maker.wallet.broadcast_tx(tx).unwrap();
+    mine_tx(&txid);
+    maker.wallet.psbt_op_apply(online, &op).unwrap();
+    MOCK_CLOCK_SKEW_MARGIN.replace(None);
+    MOCK_RETENTION_GRACE.replace(None);
+}
+
+#[cfg(feature = "electrum")]
+#[test]
+#[serial]
+fn script_payment_unknown_until_confirmed_conflict() {
+    initialize();
+    let mut sender = get_funded_party!();
+    let mut maker = funded_party_with_fee_utxos();
+    let mut recipient = get_empty_party!();
+    let locked = lock_in_htlc(&mut sender, None);
+    accept_htlc_lock(&mut maker, &locked);
+    let (payment, op, _) = prepare_script_payment_expiring(
+        &mut maker,
+        &locked,
+        &recipient.witness_receive().invoice,
+        (now().unix_timestamp() - 600) as u64,
+    );
+    // Simulate a crash around ack.prepare. The proxy has no record of the payment.
+    maker
+        .wallet
+        .psbt_op_mark_posted(
+            &op,
+            PsbtOpPosted {
+                transfer_id: payment.transfer_id(),
+                proxy_url: PROXY_URL.to_owned(),
+                deadline: 1,
+                released: false,
+            },
+        )
+        .unwrap();
+    let online = maker.party_online();
+    assert_eq!(
+        maker
+            .wallet
+            .revoke_script_payment(online, &payment, &op, &PROXY_ENDPOINT)
+            .unwrap(),
+        ScriptPaymentRevocation::Unknown
+    );
+    assert!(!maker.fail_transfers_all());
+    assert_matches!(
+        maker.wallet.psbt_op_abort(online, &op),
+        Err(Error::InvalidPsbtOperationStatus { .. })
+    );
+
+    let mut other = funded_party_with_fee_utxos();
+    accept_htlc_lock(&mut other, &locked);
+    let spend = prepare_htlc_spend(&mut other, &locked, HtlcPath::KeyPath, 4243);
+    let competing = sign_htlc_spend(&other, &locked, &spend.psbt, HtlcPath::KeyPath);
+    let txid = competing.compute_txid().to_string();
+    other.wallet.broadcast_tx(competing).unwrap();
+    assert_matches!(
+        maker.wallet.psbt_op_abort(online, &op),
+        Err(Error::InvalidPsbtOperationStatus { .. })
+    );
+    mine_tx(&txid);
+    maker.wallet.psbt_op_abort(online, &op).unwrap();
 }

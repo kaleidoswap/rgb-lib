@@ -10,7 +10,8 @@
 //!    sends the consignment. The TX stays on the sender's proxy until the recipient ACKs;
 //! 3. [`Wallet::script_payment_ack`] tells the recipient's answer. On an ACK the TX can be
 //!    broadcast, and the recipient may do it too;
-//! 4. [`Wallet::revoke_script_payment`] gives it up, unless the recipient already has the TX.
+//! 4. [`Wallet::revoke_script_payment`] attempts to withdraw the TX. Only a confirmed revocation
+//!    rules out the recipient obtaining it from the proxy.
 //!
 //! Nothing is saved to the wallet DB, besides the PSBT operation: the caller keeps the
 //! [`ScriptPayment`] and the signed TX.
@@ -34,7 +35,7 @@ pub struct ScriptPayment {
     /// Blinding of the seal on the output paying the recipient, who derives the same one.
     pub blinding: u64,
     /// UNIX timestamp after which the recipient can no longer ACK the payment. One that did may
-    /// obtain and broadcast the TX until the deadline [`Wallet::post_script_payment`] returns.
+    /// retrieve the TX until the deadline [`Wallet::post_script_payment`] returns.
     pub expiration_timestamp: u64,
     recipient_pubkey: [u8; 32],
     encryption: Encryption,
@@ -230,8 +231,9 @@ impl Wallet {
     /// consignment: before giving the payment up, [revoke](Wallet::revoke_script_payment) it. Until
     /// then the operation can't be aborted.
     ///
-    /// Returns the UNIX timestamp until which a recipient that ACKed may broadcast the TX. The
-    /// operation has to expire at least 5 minutes after it.
+    /// Returns the UNIX timestamp until which a recipient that ACKed may retrieve the TX.
+    /// The operation has to expire at least 5 minutes after it. A recipient holding the TX
+    /// may still broadcast it after either deadline.
     ///
     /// <div class="warning">This method is meant for special usage on HTLC outpoints</div>
     pub fn post_script_payment(
@@ -245,7 +247,7 @@ impl Wallet {
         info!(self.logger(), "Posting script payment...");
         self.check_online(online)?;
         let txid = signed_tx.compute_txid().to_string();
-        let operation = self.psbt_op_by_txid(&txid)?;
+        let (operation, fascia) = self.psbt_op_with_fascia_by_txid(&txid)?;
         if operation.operation_id != operation_id
             || operation.status != rust_only::PsbtOperationStatus::Prepared
         {
@@ -282,12 +284,28 @@ impl Wallet {
             });
         };
 
-        let consignment = self.psbt_op_consignment(operation_id, &payment.asset_id)?;
-        let consignment_hash = hex::encode(sha256_digest(&consignment));
         let sender_sk = payment.sender_key();
         let sender_pubkey = hex::encode(sender_sk.verifying_key().to_bytes());
         let recipient_vk = verifying_key_from_bytes(&payment.recipient_pubkey)?;
         let derived = derive_shared(&sender_sk, &recipient_vk)?;
+        // The single allocation above must use the exact seal the recipient will derive.
+        // Recreating a ScriptPayment for the same invoice generates a new sender key.
+        let seal = GraphSeal::with_blinded_vout(vout, derived.seal_blinding);
+        if payment.blinding != derived.seal_blinding
+            || !fascia
+                .bundles()
+                .values()
+                .flat_map(|bundle| bundle.known_transitions.iter())
+                .flat_map(|known| known.transition.assignments.values())
+                .flat_map(|assigns| assigns.as_fungible())
+                .any(|assignment| assignment.revealed_seal() == Some(seal))
+        {
+            return Err(Error::InvalidColoringInfo {
+                details: s!("the operation doesn't use the payment's seal blinding"),
+            });
+        }
+        let consignment = self.psbt_op_consignment(operation_id, &payment.asset_id)?;
+        let consignment_hash = hex::encode(sha256_digest(&consignment));
         let tx_bytes = bdk_wallet::bitcoin::consensus::encode::serialize(signed_tx);
         let tx_hash = sha256_digest(&tx_bytes);
         let signed_tx_hash = hex::encode(tx_hash);
@@ -317,7 +335,7 @@ impl Wallet {
                 ),
             )
         });
-        let broadcast_deadline = payment
+        let retention_deadline = payment
             .expiration_timestamp
             .saturating_add(u64::from(sender_proxy_retention_grace(&sender_proxy_url)?));
         self.psbt_op_mark_posted(
@@ -325,7 +343,8 @@ impl Wallet {
             rust_only::PsbtOpPosted {
                 transfer_id: payment.transfer_id(),
                 proxy_url: sender_proxy_url.clone(),
-                deadline: broadcast_deadline,
+                deadline: retention_deadline,
+                released: false,
             },
         )?;
         let prepared = ProxyClient::new(&sender_proxy_url)?.prepare_ack(
@@ -365,7 +384,7 @@ impl Wallet {
             &mut false,
         )?;
         info!(self.logger(), "Post script payment completed");
-        Ok(broadcast_deadline)
+        Ok(retention_deadline)
     }
 
     /// Ask the sender's proxy for the recipient's answer to a posted payment.
@@ -382,7 +401,8 @@ impl Wallet {
         let consignment = self.psbt_op_consignment(operation_id, &payment.asset_id)?;
         let consignment_hash = hex::encode(sha256_digest(&consignment));
         let transfer_id = payment.transfer_id();
-        let client = ProxyClient::new(&self.convert_transport_endpoint_url(sender_proxy)?)?;
+        let sender_proxy_url = self.convert_transport_endpoint_url(sender_proxy)?;
+        let client = ProxyClient::new(&sender_proxy_url)?;
         let res = get_ack_signed(
             &client,
             std::slice::from_ref(&transfer_id),
@@ -413,6 +433,7 @@ impl Wallet {
             return Err(Error::InvalidContentSignature);
         }
         Ok(if ack {
+            self.psbt_op_mark_released(operation_id, &transfer_id, &sender_proxy_url)?;
             ScriptPaymentAck::Acked
         } else {
             ScriptPaymentAck::Nacked
@@ -421,11 +442,10 @@ impl Wallet {
 
     /// Withdraw the signed TX of a posted payment from the sender's proxy.
     ///
-    /// Only once [`ScriptPaymentRevocation::Revoked`] can the operation be aborted and the script
-    /// be spent otherwise with no risk of paying the recipient too. A payment the proxy doesn't
-    /// know is revoked if it was never posted, or once its broadcast deadline has passed with the
-    /// TX not on chain. Always spend the same script output to pay again: whatever a recipient
-    /// kept, only one of the payments can then confirm.
+    /// A posted payment remains protected until the proxy confirms revocation or a conflicting
+    /// spend confirms and the retention period ends. A proxy that forgot the payment can't tell
+    /// whether the TX was released. Always spend the same script output to pay again so only one
+    /// of the payments can confirm.
     ///
     /// <div class="warning">This method is meant for special usage on HTLC outpoints</div>
     pub fn revoke_script_payment(
@@ -447,17 +467,27 @@ impl Wallet {
                 details: format!("operation {operation_id} is posted for another payment"),
             });
         }
+        if posted.as_ref().is_some_and(|posted| posted.released) {
+            return Ok(ScriptPaymentRevocation::Released);
+        }
         let client = ProxyClient::new(&sender_proxy_url)?;
-        match clean_ack_signed(&client, &[transfer_id], &payment.sender_key())? {
+        match clean_ack_signed(
+            &client,
+            std::slice::from_ref(&transfer_id),
+            &payment.sender_key(),
+        )? {
             CleanAckOutcome::Revoked => {}
-            CleanAckOutcome::Released => return Ok(ScriptPaymentRevocation::Released),
-            CleanAckOutcome::Unknown if posted.is_some_and(|posted| !posted.is_over()) => {
-                return Ok(ScriptPaymentRevocation::Unknown);
+            CleanAckOutcome::Released => {
+                self.psbt_op_mark_released(operation_id, &transfer_id, &sender_proxy_url)?;
+                return Ok(ScriptPaymentRevocation::Released);
             }
             // the proxy forgot it: the recipient may have got the TX before
             CleanAckOutcome::Unknown => {
                 if self.indexer().get_tx_confirmations(&txid)?.is_some() {
                     return Ok(ScriptPaymentRevocation::Released);
+                }
+                if posted.is_some() {
+                    return Ok(ScriptPaymentRevocation::Unknown);
                 }
             }
         }

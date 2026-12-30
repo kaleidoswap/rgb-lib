@@ -146,6 +146,14 @@ impl From<Option<u64>> for PsbtOpExpiry {
     }
 }
 
+#[cfg(feature = "_online")]
+fn batch_expiration(timestamp: Option<u64>) -> Result<Option<i64>, Error> {
+    timestamp
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| Error::InvalidExpiration)
+}
+
 #[cfg(all(test, feature = "_online"))]
 thread_local! {
     pub(crate) static MOCK_FAIL_AFTER_STASH_CONSUME: std::cell::RefCell<bool> =
@@ -446,20 +454,21 @@ struct PsbtOpMeta {
     batch_transfer_idx: Option<i32>,
     #[serde(default)]
     broadcast: PsbtBroadcastState,
-    /// Set while a proxy may hand the signed witness tx to a recipient.
+    /// Set while a proxy may hand out the signed witness tx or the recipient may hold it.
     #[serde(default)]
     posted: Option<PsbtOpPosted>,
     hashes: PsbtOpPayloadHashes,
 }
 
-/// Where the signed witness tx of an operation was left, and until when a recipient that got it
-/// from there may broadcast it.
+/// The proxy's retention deadline only limits retrieval. A released TX remains spendable.
 #[cfg(feature = "_online")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PsbtOpPosted {
     pub(crate) transfer_id: String,
     pub(crate) proxy_url: String,
     pub(crate) deadline: u64,
+    #[serde(default)]
+    pub(crate) released: bool,
 }
 
 #[cfg(feature = "_online")]
@@ -1918,6 +1927,7 @@ impl Wallet {
         min_confirmations: u8,
         expiration_timestamp: Option<u64>,
     ) -> Result<i32, Error> {
+        let expiration_timestamp = batch_expiration(expiration_timestamp)?;
         let runtime = self.rgb_stock(txn)?;
         let mut spent: HashMap<ContractId, HashMap<OutPoint, Vec<Assignment>>> = HashMap::new();
         for contract_id in coloring_info.asset_info_map.keys() {
@@ -2142,6 +2152,7 @@ impl Wallet {
         min_confirmations: u8,
         expiration_timestamp: Option<u64>,
     ) -> Result<ColorPrepareResult, Error> {
+        let expiration_timestamp = batch_expiration(expiration_timestamp)?;
         let witness_txid = psbt.get_txid();
         let mut transfers = vec![];
         let mut spent: HashMap<ContractId, HashMap<OutPoint, Vec<Assignment>>> = HashMap::new();
@@ -2244,7 +2255,7 @@ impl Wallet {
         coloring_info: &ColoringInfo,
         shift_output_map_for_opreturn_first: bool,
         min_confirmations: u8,
-        expiration_timestamp: Option<u64>,
+        expiration_timestamp: Option<i64>,
         allow_consume_transfer_fascia: bool,
         runtime: &RgbStock<'_>,
     ) -> Result<i32, Error> {
@@ -2284,7 +2295,7 @@ impl Wallet {
         coloring_info: &ColoringInfo,
         shift_output_map_for_opreturn_first: bool,
         min_confirmations: u8,
-        expiration_timestamp: Option<u64>,
+        expiration_timestamp: Option<i64>,
         runtime: &RgbStock<'_>,
     ) -> Result<i32, Error> {
         let created_at = now().unix_timestamp();
@@ -2311,7 +2322,7 @@ impl Wallet {
         let batch_transfer = DbBatchTransferActMod {
             txid: ActiveValue::Set(Some(txid.to_string())),
             status: ActiveValue::Set(TransferStatus::Initiated),
-            expiration: ActiveValue::Set(expiration_timestamp.map(|t| t as i64)),
+            expiration: ActiveValue::Set(expiration_timestamp),
             created_at: ActiveValue::Set(created_at),
             min_confirmations: ActiveValue::Set(min_confirmations),
             incoming: ActiveValue::Set(false),
@@ -2903,13 +2914,13 @@ impl Wallet {
         Ok(ops)
     }
 
-    fn psbt_op_from_meta(&self, meta: &PsbtOpMeta) -> Result<PsbtOperation, Error> {
+    fn psbt_op_from_meta(&self, meta: &PsbtOpMeta) -> Result<(PsbtOperation, Fascia), Error> {
         let (psbt, fascia) = self.psbt_op_verify_committed_payloads(meta)?;
         let operation_dir = PathBuf::from(PSBT_OPS_DIR)
             .join(&meta.operation_id)
             .to_string_lossy()
             .into_owned();
-        Ok(PsbtOperation {
+        let operation = PsbtOperation {
             operation_id: meta.operation_id.clone(),
             colored_psbt: psbt.to_string(),
             operation_dir,
@@ -2917,7 +2928,8 @@ impl Wallet {
             broadcast: meta.broadcast,
             txid: meta.txid.clone(),
             allocations: fascia_allocations(&fascia)?,
-        })
+        };
+        Ok((operation, fascia))
     }
 
     fn psbt_op_resolve_batch_idx(&self, meta: &PsbtOpMeta) -> Result<Option<i32>, Error> {
@@ -2998,13 +3010,13 @@ impl Wallet {
         expiry: PsbtOpExpiry,
     ) -> Result<PsbtOpPrepareResult, Error> {
         info!(self.logger(), "Preparing HTLC color operation...");
-        let expiration_timestamp = match expiry {
+        let expiration_timestamp = batch_expiration(match expiry {
             PsbtOpExpiry::Default => {
                 Some(now().unix_timestamp() as u64 + PSBT_OP_DEFAULT_EXPIRATION_SECS)
             }
             PsbtOpExpiry::At(timestamp) => Some(timestamp),
             PsbtOpExpiry::Never => None,
-        };
+        })?;
         let txn = self.database().begin_transaction()?;
         let (runtime, override_set) =
             self.prepare_color_psbt_for_outpoints(&txn, psbt, &coloring_info, input_outpoints)?;
@@ -3317,8 +3329,8 @@ impl Wallet {
 
     /// Abort a prepared HTLC operation whose witness TX did not reach the network.
     ///
-    /// After a broadcast attempt rollback is refused until the batch transfer expires; past that
-    /// the indexer decides, as for [`TransferStatus::WaitingBroadcast`].
+    /// After a local broadcast attempt rollback is refused until the batch transfer expires.
+    /// A posted script payment additionally requires revocation or a confirmed conflicting spend.
     ///
     /// Rolls back a linked Initiated batch via `fail_transfers` when present.
     ///
@@ -3333,7 +3345,7 @@ impl Wallet {
             if let Some(idx) = batch_transfer_idx {
                 self.psbt_op_fail_batch_if_initiated(online, idx)?;
             }
-            self.psbt_op_backup_after_coherent_failure()?;
+            self.psbt_op_backup_after_change()?;
             info!(self.logger(), "HTLC abort completed");
             return Ok(());
         }
@@ -3370,7 +3382,7 @@ impl Wallet {
                 ),
             });
         }
-        if meta.posted.as_ref().is_some_and(|posted| !posted.is_over()) {
+        if self.psbt_op_payment_blocks_rollback(&meta)? {
             return Err(Error::InvalidPsbtOperationStatus {
                 details: format!(
                     "a recipient may still broadcast operation {operation_id}; revoke its payment"
@@ -3407,7 +3419,7 @@ impl Wallet {
             });
         }
         self.psbt_op_journal_failed(&mut meta, batch_transfer_idx)?;
-        self.psbt_op_backup_after_coherent_failure()?;
+        self.psbt_op_backup_after_change()?;
         info!(self.logger(), "HTLC abort completed");
         Ok(())
     }
@@ -3470,24 +3482,37 @@ impl Wallet {
         Ok(healed)
     }
 
-    /// Whether a Prepared operation linked to this batch reported a broadcast attempt and the
-    /// batch has not expired yet.
+    /// Expiry alone cannot invalidate a signed TX. After the proxy retention period a
+    /// confirmed competing spend can release the operation even if the proxy is unavailable.
+    fn psbt_op_payment_blocks_rollback(&self, meta: &PsbtOpMeta) -> Result<bool, Error> {
+        let Some(posted) = &meta.posted else {
+            return Ok(false);
+        };
+        if !posted.is_over() {
+            return Ok(true);
+        }
+        let (psbt, _) = self.psbt_op_verify_committed_payloads(meta)?;
+        for input in &psbt.unsigned_tx.input {
+            if self
+                .indexer()
+                .output_spent_on_chain(&input.previous_output)?
+            {
+                // The spend could be our own TX, confirmed while checking the inputs.
+                return Ok(self.indexer().get_tx_confirmations(&meta.txid)?.is_some());
+            }
+        }
+        Ok(true)
+    }
+
+    /// A local broadcast attempt protects the batch until expiry. A posted payment can
+    /// still be broadcast by its recipient afterwards.
     pub(crate) fn psbt_op_has_live_broadcast(
         &self,
         batch_transfer: &DbBatchTransfer,
     ) -> Result<bool, Error> {
-        let now = now().unix_timestamp();
-        if batch_transfer
-            .expiration
-            .is_some_and(|expiration| expiration < now)
-        {
-            return Ok(false);
-        }
+        let expired = batch_transfer.is_expired(now().unix_timestamp());
         for meta in self.psbt_op_scan()? {
             if meta.status != PsbtOperationStatus::Prepared {
-                continue;
-            }
-            if meta.broadcast == PsbtBroadcastState::NotAttempted && meta.posted.is_none() {
                 continue;
             }
             let linked = match meta.batch_transfer_idx {
@@ -3497,14 +3522,17 @@ impl Wallet {
                     .as_deref()
                     .is_some_and(|txid| meta.txid == txid),
             };
-            if linked {
+            if linked
+                && ((!expired && meta.broadcast != PsbtBroadcastState::NotAttempted)
+                    || self.psbt_op_payment_blocks_rollback(&meta)?)
+            {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    fn psbt_op_backup_after_coherent_failure(&self) -> Result<(), Error> {
+    fn psbt_op_backup_after_change(&self) -> Result<(), Error> {
         let txn = self.database().begin_transaction()?;
         self.update_backup_info(&txn, false)?;
         txn.commit()?;
@@ -3580,9 +3608,8 @@ impl Wallet {
         }
     }
 
-    /// Record that the signed witness tx is about to be left with a proxy: from here the operation
-    /// can't be rolled back until [cleared](Self::psbt_op_clear_posted). Leaving it for another
-    /// payment or with another proxy meanwhile is refused.
+    /// Record the payment before the proxy can release the signed TX. Refuse posting another
+    /// payment or switching proxies while the original payment is outstanding.
     pub(crate) fn psbt_op_mark_posted(
         &self,
         operation_id: &str,
@@ -3604,30 +3631,34 @@ impl Wallet {
                 });
             }
             posted.deadline = std::cmp::max(posted.deadline, earlier.deadline);
+            posted.released = earlier.released;
         }
         let over = posted
             .deadline
             .saturating_add(u64::from(clock_skew_margin()));
-        if let Some(idx) = self.psbt_op_resolve_batch_idx(&meta)? {
-            if self.psbt_op_batch_status(idx)? != Some(TransferStatus::Initiated) {
-                return Err(Error::InvalidPsbtOperationStatus {
-                    details: format!(
-                        "operation {operation_id} batch transfer {idx} is no longer Initiated"
-                    ),
-                });
-            }
-            let expiration = self
-                .psbt_op_batch(idx)?
-                .and_then(|batch_transfer| batch_transfer.expiration);
-            // an expired batch can be rolled back
-            if expiration.is_some_and(|expiration| {
-                u64::try_from(expiration).is_ok_and(|expiration| expiration < over)
-            }) {
-                return Err(Error::InvalidExpiration);
-            }
+        let missing_batch = || Error::InvalidPsbtOperationStatus {
+            details: format!("operation {operation_id} has no matching Initiated batch"),
+        };
+        let idx = self
+            .psbt_op_resolve_batch_idx(&meta)?
+            .ok_or_else(missing_batch)?;
+        let batch = self
+            .psbt_op_batch(idx)?
+            .filter(|b| {
+                !b.incoming
+                    && b.status == TransferStatus::Initiated
+                    && b.txid.as_deref() == Some(meta.txid.as_str())
+            })
+            .ok_or_else(missing_batch)?;
+        if let Some(expiration) = batch.expiration
+            && u64::try_from(expiration).map_err(|_| Error::InvalidExpiration)? < over
+        {
+            return Err(Error::InvalidExpiration);
         }
+        Self::psbt_op_set_batch_identity(&mut meta, idx)?;
         meta.posted = Some(posted);
-        self.psbt_op_write_meta(operation_id, &meta)
+        self.psbt_op_write_meta(operation_id, &meta)?;
+        self.psbt_op_backup_after_change()
     }
 
     /// The txid of an operation and where its signed witness tx was left, if it was.
@@ -3639,12 +3670,36 @@ impl Wallet {
         Ok((meta.txid, meta.posted))
     }
 
+    /// Remember a signed ACK or an explicit release even if the proxy subsequently loses data.
+    pub(super) fn psbt_op_mark_released(
+        &self,
+        operation_id: &str,
+        transfer_id: &str,
+        proxy_url: &str,
+    ) -> Result<(), Error> {
+        let mut meta = self.psbt_op_read_meta(operation_id)?;
+        if let Some(posted) = &mut meta.posted {
+            if posted.transfer_id != transfer_id || posted.proxy_url != proxy_url {
+                return Err(Error::InvalidPsbtOperationStatus {
+                    details: format!("operation {operation_id} is posted for another payment"),
+                });
+            }
+            if !posted.released {
+                posted.released = true;
+                self.psbt_op_write_meta(operation_id, &meta)?;
+                self.psbt_op_backup_after_change()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Record that no recipient can get the signed witness tx anymore. A broadcast attempt of the
     /// caller's stays recorded.
     pub(crate) fn psbt_op_clear_posted(&self, operation_id: &str) -> Result<(), Error> {
         let mut meta = self.psbt_op_read_meta(operation_id)?;
         if meta.posted.take().is_some() {
             self.psbt_op_write_meta(operation_id, &meta)?;
+            self.psbt_op_backup_after_change()?;
         }
         Ok(())
     }
@@ -3680,6 +3735,13 @@ impl Wallet {
     /// <div class="warning">This method is meant for special usage and is normally not needed, use
     /// it only if you know what you're doing</div>
     pub fn psbt_op_by_txid(&self, txid: &str) -> Result<PsbtOperation, Error> {
+        Ok(self.psbt_op_with_fascia_by_txid(txid)?.0)
+    }
+
+    pub(super) fn psbt_op_with_fascia_by_txid(
+        &self,
+        txid: &str,
+    ) -> Result<(PsbtOperation, Fascia), Error> {
         let matches: Vec<PsbtOpMeta> = self
             .psbt_op_scan()?
             .into_iter()
@@ -3733,7 +3795,7 @@ impl Wallet {
                 .iter()
                 .any(|i| i.previous_output == spent)
             {
-                ops.push(self.psbt_op_from_meta(&meta)?);
+                ops.push(self.psbt_op_from_meta(&meta)?.0);
             }
         }
         Ok(ops)
