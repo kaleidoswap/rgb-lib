@@ -14,6 +14,8 @@ pub(crate) const NUM_KNOWN_SCHEMAS: usize = 5;
 
 pub(crate) const RGB_LIB_DB_NAME: &str = "rgb_lib_db";
 pub(crate) const WALLET_LOCK_FILE: &str = "wallet.lock";
+#[cfg(any(feature = "_online", unix))]
+pub(crate) const SCRIPT_PROXY_KEY_FILE: &str = "script_proxy.key";
 pub(crate) const WALLET_RESTORE_MARKER: &str = "restore.in_progress";
 
 // extension received consignment files were saved with before RGB_BIN_EXTENSION

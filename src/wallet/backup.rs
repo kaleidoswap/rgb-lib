@@ -888,7 +888,23 @@ pub(crate) fn unzip(zip_path: &PathBuf, path_out: &Path, logger: &Logger) -> Res
                 debug!(logger, "creating parent dir {}", p.display());
                 fs::create_dir_all(p)?;
             }
-            let mut outfile = fs::File::create(&outpath)?;
+            let mut options = fs::File::options();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            let script_key = outpath.ends_with(core::SCRIPT_PROXY_KEY_FILE);
+            #[cfg(unix)]
+            if script_key {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut outfile = options.open(&outpath)?;
+            #[cfg(unix)]
+            if script_key {
+                // OpenOptions::mode only affects creation. Set the mode on the
+                // opened file before writing, even when replacing an entry.
+                use std::os::unix::fs::PermissionsExt;
+                outfile.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
             io::copy(&mut file, &mut outfile)?;
         }
     }
@@ -1694,6 +1710,32 @@ mod tests {
                 .join(WALLET_LOCK_FILE)
                 .exists()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unzip_restores_private_script_key_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let archive = tempdir.path().join("backup.zip");
+        let mut zip = ZipWriter::new(fs::File::create(&archive).unwrap());
+        zip.start_file(core::SCRIPT_PROXY_KEY_FILE, SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&[0; 32]).unwrap();
+        zip.finish().unwrap();
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let path = tempdir.path().join(core::SCRIPT_PROXY_KEY_FILE);
+        for existing in [false, true] {
+            if existing {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            unzip(&archive, tempdir.path(), &logger).unwrap();
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 
     #[test]

@@ -94,7 +94,7 @@ fn parse_proxy_auth_keys(
 
 /// Request the ACKs of the operation of `transfer_ids` from the sender proxy (`ack.get`), signing
 /// the request with the operation (sender) key.
-fn get_ack_signed(
+pub(crate) fn get_ack_signed(
     proxy_client: &ProxyClient,
     transfer_ids: &[String],
     sender_sk: &ed25519_dalek::SigningKey,
@@ -107,7 +107,7 @@ fn get_ack_signed(
 
 /// Revoke the signed TXs of the operation of `transfer_ids` on the sender proxy (`ack.clean`),
 /// signing the request with the operation (sender) key.
-fn clean_ack_signed(
+pub(crate) fn clean_ack_signed(
     proxy_client: &ProxyClient,
     transfer_ids: &[String],
     sender_sk: &ed25519_dalek::SigningKey,
@@ -226,12 +226,17 @@ fn incoming_expired(batch_transfer: &DbBatchTransfer, now: i64) -> bool {
 /// The retention grace advertised by a sender proxy (`retention_grace_secs`), i.e. how long
 /// after an operation expiration it keeps a released signed TX available to the recipients. A
 /// proxy not advertising it is considered to grant none.
-fn sender_proxy_retention_grace(proxy_url: &str) -> Result<u32, Error> {
+pub(crate) fn sender_proxy_retention_grace(proxy_url: &str) -> Result<u32, Error> {
+    client_retention_grace(&ProxyClient::new(proxy_url)?)
+}
+
+/// Same as [`sender_proxy_retention_grace`], with the given client.
+pub(crate) fn client_retention_grace(client: &ProxyClient) -> Result<u32, Error> {
     #[cfg(test)]
     if let Some(grace) = mock_retention_grace() {
         return Ok(grace);
     }
-    let res = ProxyClient::new(proxy_url)?.get_info()?;
+    let res = client.get_info()?;
     if let Some(err) = res.error {
         return Err(map_proxy_error(err));
     }
@@ -242,7 +247,7 @@ fn sender_proxy_retention_grace(proxy_url: &str) -> Result<u32, Error> {
 }
 
 /// The minimum sender proxy retention grace a recipient requires to ACK a transfer.
-fn min_sender_retention_grace() -> u32 {
+pub(crate) fn min_sender_retention_grace() -> u32 {
     #[cfg(test)]
     if let Some(grace) = mock_min_retention_grace() {
         return grace;
@@ -276,7 +281,7 @@ fn broadcast_deadline(
 /// Minimum time between the expiration of an outgoing operation and the earliest invoice
 /// expiration among its recipients (see [`INVOICE_EXPIRATION_MARGIN_SECS`]), following the clock
 /// skew margin it accounts for.
-fn invoice_expiration_margin() -> u32 {
+pub(crate) fn invoice_expiration_margin() -> u32 {
     #[cfg(test)]
     if let Some(skew_margin) = mock_clock_skew_margin() {
         return 2 * skew_margin;
@@ -296,7 +301,7 @@ fn evm_rpc_urls(evm_chains: &HashMap<u64, EvmChain>) -> HashMap<u64, String> {
 /// the future, since one expiring sooner could already be expired on the sender proxy's clock,
 /// and at most [`MAX_EXPIRATION_SECS`] in the future. For a proxy recipient the invoice
 /// expiration bounds it further, but a donation has none.
-fn check_operation_expiration(expiration_timestamp: i64) -> Result<(), Error> {
+pub(crate) fn check_operation_expiration(expiration_timestamp: i64) -> Result<(), Error> {
     let now_ts = now().unix_timestamp();
     if expiration_timestamp < now_ts + i64::from(clock_skew_margin())
         || expiration_timestamp > now_ts + i64::from(MAX_EXPIRATION_SECS)
@@ -1894,13 +1899,30 @@ pub trait WalletOnline: WalletOffline {
         consignment_hash: &str,
         recipient_seed: &[u8],
     ) -> Result<PostAckResponse, Error> {
+        self.sign_and_post_ack_with(
+            &ProxyClient::new(sender_proxy)?,
+            transfer_id,
+            ack,
+            consignment_hash,
+            recipient_seed,
+        )
+    }
+
+    /// Same as [`sign_and_post_ack`](Self::sign_and_post_ack), with the given client.
+    fn sign_and_post_ack_with(
+        &self,
+        proxy_client: &ProxyClient,
+        transfer_id: &str,
+        ack: bool,
+        consignment_hash: &str,
+        recipient_seed: &[u8],
+    ) -> Result<PostAckResponse, Error> {
         let seed: [u8; 32] = recipient_seed.try_into().map_err(|_| Error::Internal {
             details: s!("invalid recipient secret key"),
         })?;
         let sk = ed25519_from_seed(&seed);
         let digest = Self::ack_digest(transfer_id, ack, consignment_hash);
         let sig = hex::encode(sign_ed25519(&sk, &digest));
-        let proxy_client = ProxyClient::new(sender_proxy)?;
         let res = proxy_client.post_ack(transfer_id, ack, &sig)?;
         if let Some(err) = res.error {
             return Err(map_proxy_error(err));
