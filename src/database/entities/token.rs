@@ -2,6 +2,8 @@
 
 use sea_orm::entity::prelude::*;
 
+use crate::database::columns::impl_model;
+
 #[derive(Copy, Clone, Default, Debug, DeriveEntity)]
 pub struct Entity;
 
@@ -11,7 +13,7 @@ impl EntityName for Entity {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, DeriveModel, DeriveActiveModel, Eq)]
+#[derive(Clone, Debug, PartialEq, DeriveActiveModel, Eq)]
 pub struct Model {
     pub idx: i32,
     pub asset_idx: i32,
@@ -22,6 +24,17 @@ pub struct Model {
     pub embedded_media: bool,
     pub reserves: bool,
 }
+
+impl_model!(
+    idx => Idx,
+    asset_idx => AssetIdx,
+    index => Index,
+    ticker => Ticker,
+    name => Name,
+    details => Details,
+    embedded_media => EmbeddedMedia,
+    reserves => Reserves,
+);
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveColumn)]
 pub enum Column {

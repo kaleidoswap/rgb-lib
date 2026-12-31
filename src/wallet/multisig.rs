@@ -1069,6 +1069,12 @@ impl MultisigWallet {
     ///
     /// Returns [`Error::WalletAlreadyOpen`] if another instance owns the directory.
     pub fn new(wallet_data: WalletData, keys: MultisigKeys) -> Result<Self, Error> {
+        #[cfg(feature = "postgres")]
+        if wallet_data.database_type == DatabaseType::Postgres {
+            return Err(Error::UnsupportedDatabaseOperation {
+                details: s!("multisig wallets can only be stored in SQLite"),
+            });
+        }
         // cosigners derive addresses through the hub, which can't reuse them
         if wallet_data.address_reuse_vanilla || wallet_data.address_reuse_colored_auto {
             return Err(Error::UnsupportedAddressReuse {

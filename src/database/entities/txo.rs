@@ -2,6 +2,8 @@
 
 use sea_orm::entity::prelude::*;
 
+use crate::database::columns::impl_model;
+
 #[derive(Copy, Clone, Default, Debug, DeriveEntity)]
 pub struct Entity;
 
@@ -11,7 +13,7 @@ impl EntityName for Entity {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, DeriveModel, DeriveActiveModel, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, DeriveActiveModel, Eq, Hash)]
 pub struct Model {
     pub idx: i32,
     pub txid: String,
@@ -21,6 +23,16 @@ pub struct Model {
     pub exists: bool,
     pub pending_witness: bool,
 }
+
+impl_model!(
+    idx => Idx,
+    txid => Txid,
+    vout => Vout,
+    btc_amount => BtcAmount,
+    spent => Spent,
+    exists => Exists,
+    pending_witness => PendingWitness,
+);
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveColumn)]
 pub enum Column {

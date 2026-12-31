@@ -9,10 +9,17 @@ use super::*;
 // ────────────────────────────────────────────────────────────
 
 /// Supported database types.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+///
+/// The type is recorded in the wallet manifest when the wallet is created, and a wallet only opens
+/// with the type it was created with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum DatabaseType {
-    /// A SQLite database
+    /// A SQLite database, inside the wallet directory
     Sqlite,
+    /// A PostgreSQL database, whose connection settings are supplied when opening the wallet (see
+    /// [`Wallet::new_postgres`]) and never stored by rgb-lib
+    #[cfg(feature = "postgres")]
+    Postgres,
 }
 
 /// Data that defines a [`Wallet`].
