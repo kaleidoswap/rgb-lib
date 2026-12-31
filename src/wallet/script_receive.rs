@@ -63,6 +63,43 @@ pub struct ScriptTransfer {
     sender_proxy: String,
     sender_pubkey: String,
     consignment_hash: String,
+    tag: [u8; 32],
+}
+
+impl ScriptTransfer {
+    /// Authenticate the exact result of validation, including both approved
+    /// endpoints, before any use of the application-saved state. Keep the
+    /// potentially large consignment out of the metadata buffer.
+    fn authenticator(&self, seed: &[u8; 32]) -> Result<SimpleHmac<Sha256>, Error> {
+        let mut key = [0; 32];
+        Hkdf::<Sha256>::new(None, seed)
+            .expand(b"rgb-lib/script-transfer/v1", &mut key)
+            .expect("HKDF expand to 32 bytes");
+        let mut mac = <SimpleHmac<Sha256> as hmac::digest::KeyInit>::new_from_slice(&key)
+            .expect("HMAC accepts any key length");
+        let metadata = serde_json::to_vec(&(
+            &self.txid,
+            self.vout,
+            self.blinding,
+            self.amount_sat,
+            self.donation,
+            &self.proxy_url,
+            &self.transfer_id,
+            &self.sender_proxy,
+            &self.sender_pubkey,
+            &self.consignment_hash,
+        ))
+        .map_err(InternalError::from)?;
+        mac.update(&metadata);
+        mac.update(self.consignment.as_bytes());
+        Ok(mac)
+    }
+
+    fn verify(&self, seed: &[u8; 32]) -> Result<(), Error> {
+        self.authenticator(seed)?
+            .verify_slice(&self.tag)
+            .map_err(|_| Error::InvalidContentSignature)
+    }
 }
 
 /// What [`Wallet::fetch_script_transfer`] found.
@@ -436,7 +473,7 @@ impl Wallet {
             refuse!("the sender's proxy doesn't keep a released TX long enough");
         }
 
-        Ok(Ok(ScriptTransfer {
+        let mut transfer = ScriptTransfer {
             consignment: general_purpose::STANDARD.encode(&bytes),
             txid: witness_id.to_string(),
             vout,
@@ -448,7 +485,10 @@ impl Wallet {
             sender_proxy,
             sender_pubkey: posted.sender_pk.clone(),
             consignment_hash: posted.consignment_hash.clone(),
-        }))
+            tag: [0; 32],
+        };
+        transfer.tag = transfer.authenticator(seed)?.finalize().into_bytes().into();
+        Ok(Ok(transfer))
     }
 
     /// ACK a transfer returned by [`Wallet::fetch_script_transfer`] and broadcast the TX the ACK
@@ -470,6 +510,7 @@ impl Wallet {
         let key = invoice
             .key
             .open(self, Role::Invoice, &invoice.recipient_id)?;
+        transfer.verify(key.as_bytes())?;
         let ack = self.sign_and_post_ack_with(
             &ProxyClient::with_timeout(&transfer.sender_proxy, SENDER_PROXY_TIMEOUT)?,
             &transfer.transfer_id,
@@ -518,12 +559,13 @@ impl Wallet {
     ) -> Result<bool, Error> {
         info!(self.logger(), "NACKing transfer to a script invoice...");
         self.check_online(online)?;
-        if transfer.donation {
-            return Ok(false);
-        }
         let key = invoice
             .key
             .open(self, Role::Invoice, &invoice.recipient_id)?;
+        transfer.verify(key.as_bytes())?;
+        if transfer.donation {
+            return Ok(false);
+        }
         match self.sign_and_post_ack_with(
             &ProxyClient::with_timeout(&transfer.sender_proxy, SENDER_PROXY_TIMEOUT)?,
             &transfer.transfer_id,

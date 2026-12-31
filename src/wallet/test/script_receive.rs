@@ -225,6 +225,55 @@ fn success() {
 
 #[test]
 #[parallel]
+fn saved_transfer_belongs_to_the_validated_invoice() {
+    initialize();
+    let mut s = setup();
+    s.pay(AMOUNT_SMALL, MIN_SAT, false);
+    let transfer = s.received();
+    let other = s
+        .receiver
+        .wallet
+        .script_invoice(
+            s.receiver.online,
+            s.script.clone(),
+            &s.expected,
+            default_rcv_expiration(),
+            TRANSPORT_ENDPOINTS.clone(),
+        )
+        .unwrap();
+    let reject = |invoice: &ScriptInvoice, transfer: &ScriptTransfer| {
+        assert_matches!(
+            s.receiver
+                .wallet
+                .ack_script_transfer(s.receiver.online, invoice, transfer),
+            Err(Error::InvalidContentSignature)
+        );
+        assert_matches!(
+            s.receiver
+                .wallet
+                .nack_script_transfer(s.receiver.online, invoice, transfer),
+            Err(Error::InvalidContentSignature)
+        );
+    };
+    reject(&other, &transfer);
+    for (field, value) in [
+        ("sender_proxy", serde_json::json!("")),
+        ("proxy_url", serde_json::json!("")),
+        ("consignment", serde_json::json!("")),
+        ("donation", serde_json::json!(true)),
+        ("amount_sat", serde_json::json!(transfer.amount_sat + 1)),
+    ] {
+        let mut saved = serde_json::to_value(&transfer).unwrap();
+        saved[field] = value;
+        reject(&s.invoice, &serde_json::from_value(saved).unwrap());
+    }
+    assert_eq!(s.received(), transfer);
+    assert!(!s.broadcast(&transfer.txid));
+    assert!(s.nack(&transfer));
+}
+
+#[test]
+#[parallel]
 fn wrong_payments_are_refused_before_they_move() {
     initialize();
     let mut s = setup();

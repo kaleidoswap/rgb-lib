@@ -1,5 +1,8 @@
 //! Public handles for the per-operation proxy keys. Keeping the root in the wallet
 //! also works for watch-only wallets and keeps it independent of Bitcoin signing keys.
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 use super::core::SCRIPT_PROXY_KEY_FILE;
 use super::*;
 
@@ -36,6 +39,9 @@ impl ScriptKey {
             // Publish only a complete file, with owner-only permissions on Unix.
             // Concurrent creators must use the same winner and never overwrite it.
             let mut tmp = tempfile::NamedTempFile::new_in(wallet.wallet_dir())?;
+            #[cfg(unix)]
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
             tmp.write_all(&random_bytes()?)?;
             tmp.as_file().sync_all()?;
             match tmp.persist_noclobber(&path) {
@@ -67,9 +73,20 @@ impl ScriptKey {
         recipient: &str,
         salt: &[u8; 32],
     ) -> Result<ed25519_dalek::SigningKey, Error> {
-        let root: [u8; 32] = fs::read(wallet.wallet_dir().join(SCRIPT_PROXY_KEY_FILE))?
-            .try_into()
-            .map_err(|_| Error::InvalidContentSignature)?;
+        // Check the published file itself, including on restart and after restore.
+        let mut file = fs::File::open(wallet.wallet_dir().join(SCRIPT_PROXY_KEY_FILE))?;
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(Error::Internal {
+                details: s!("script proxy key file must be accessible only to its owner"),
+            });
+        }
+        if !metadata.is_file() || metadata.len() != 32 {
+            return Err(Error::InvalidContentSignature);
+        }
+        let mut root = [0; 32];
+        std::io::Read::read_exact(&mut file, &mut root)?;
         let domain: &[u8] = match role {
             Role::Invoice => b"rgb-lib/script-invoice/v1/",
             Role::Payment => b"rgb-lib/script-payment/v1/",
@@ -99,6 +116,21 @@ impl ScriptKey {
 mod tests {
     use super::*;
     use crate::wallet::test::get_test_wallet;
+
+    #[cfg(unix)]
+    #[test]
+    fn script_key_requires_owner_only_access() {
+        let wallet = get_test_wallet(false, None);
+        let path = wallet.wallet_dir().join(SCRIPT_PROXY_KEY_FILE);
+        let mut file = fs::File::create_new(path).unwrap();
+        file.write_all(&[0; 32]).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o640))
+            .unwrap();
+        assert!(matches!(
+            ScriptKey::new(&wallet, Role::Invoice, "recipient"),
+            Err(Error::Internal { .. })
+        ));
+    }
 
     #[test]
     fn script_key_handle_is_wallet_role_and_recipient_bound() {
