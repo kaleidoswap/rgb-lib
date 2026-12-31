@@ -633,6 +633,16 @@ fn lock_then_claim() {
     assert_htlc_holds_lock(&claimer, &locked);
 
     let prepared = prepare_htlc_spend(&mut claimer, &locked, HtlcPath::Claim, 888);
+    // the prepared operation is still there after a restart
+    let mut claimer = restart_party(claimer);
+    #[cfg(feature = "postgres")]
+    if let Ok(operations) = claimer.wallet.list_wallet_operations() {
+        assert!(
+            operations
+                .iter()
+                .any(|o| o.operation_id == prepared.operation_id)
+        );
+    }
     let tx = sign_htlc_spend(&claimer, &locked, &prepared.psbt, HtlcPath::Claim);
     assert_eq!(
         tx.input[htlc_input_index(&prepared.psbt, locked.outpoint)]

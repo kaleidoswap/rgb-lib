@@ -9,10 +9,17 @@ use super::*;
 // ────────────────────────────────────────────────────────────
 
 /// Supported database types.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+///
+/// The type is recorded in the wallet manifest when the wallet is created, and a wallet only opens
+/// with the type it was created with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum DatabaseType {
-    /// A SQLite database
+    /// A SQLite database, inside the wallet directory
     Sqlite,
+    /// A PostgreSQL database, whose connection settings are supplied when opening the wallet (see
+    /// [`Wallet::new_postgres`]) and never stored by rgb-lib
+    #[cfg(feature = "postgres")]
+    Postgres,
 }
 
 /// Data that defines a [`Wallet`].
@@ -1621,6 +1628,49 @@ pub enum TransactionType {
     SendBtc,
     /// Incoming transaction
     Incoming,
+}
+
+/// Whether the TX of a [`WalletOperation`] is on the network, as far as the wallet has recorded.
+#[cfg(feature = "postgres")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub enum OperationBroadcast {
+    /// The wallet has never tried to broadcast it
+    NotAttempted,
+    /// The wallet was about to broadcast it and didn't record how that went: it may be on the
+    /// network
+    Attempted,
+    /// The network refused it
+    Rejected,
+    /// The network accepted it
+    Accepted,
+}
+
+/// An operation of a wallet stored in PostgreSQL: a transfer (an entry of the wallet's transfers,
+/// sent or received) or a vanilla transaction.
+#[cfg(feature = "postgres")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
+pub struct WalletOperation {
+    /// ID of the operation, which never changes. The one of an operation prepared with
+    /// `psbt_op_prepare` is the ID returned by that
+    pub operation_id: String,
+    /// Batch transfer index, if the operation is a transfer
+    pub batch_transfer_idx: Option<i32>,
+    /// Type of vanilla transaction, if the operation is one
+    pub vanilla_type: Option<WalletTransactionType>,
+    /// Transaction ID, if known
+    pub txid: Option<String>,
+    /// PSBT the operation was begun with (base64), not signed, if the wallet has built one
+    pub psbt: Option<String>,
+    /// Status of the transfer, if the operation is one
+    pub transfer_status: Option<TransferStatus>,
+    /// Whether the TX is on the network
+    pub broadcast: OperationBroadcast,
+    /// Whether the wallet stopped while ending the operation, which is then neither completed nor
+    /// known to have had no effect
+    pub interrupted: bool,
+    /// Timestamp of the creation of the operation
+    pub created_at: i64,
 }
 
 /// A pending vanilla transaction that has reserved TXOs in the wallet.

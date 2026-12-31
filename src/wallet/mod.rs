@@ -64,10 +64,16 @@ pub use offline::RgbWalletOpsOffline;
 pub use online::{RgbWalletOpsOnline, check_indexer_url};
 pub use singlesig::{SinglesigKeys, Wallet};
 
+#[cfg(feature = "postgres")]
+pub use crate::database::postgres::PostgresConfig;
+#[cfg(feature = "postgres")]
+pub use objects::{OperationBroadcast, WalletOperation};
+
 pub(crate) use backup::WalletBackup;
 pub(crate) use core::{
-    ASSETS_DIR, MEDIA_DIR, NUM_KNOWN_SCHEMAS, WALLET_LOCK_FILE, WalletCore, WalletInternals,
-    WalletManifest, db_exists, lock_wallet_dir, setup_bdk, setup_db, setup_new_wallet, setup_rgb,
+    ASSETS_DIR, DatabaseConfig, MEDIA_DIR, NUM_KNOWN_SCHEMAS, WALLET_LOCK_FILE, WalletCore,
+    WalletInternals, WalletManifest, db_exists, lock_wallet_dir, setup_bdk, setup_db,
+    setup_new_wallet, setup_rgb,
 };
 #[cfg(feature = "_online")]
 pub use core::{SyncKeychain, SyncOptions, SyncStrategy};

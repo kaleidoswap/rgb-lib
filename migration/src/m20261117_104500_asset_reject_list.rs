@@ -6,7 +6,7 @@
 
 use sea_orm_migration::{
     prelude::*,
-    sea_orm::{ConnectionTrait, Statement},
+    sea_orm::{ConnectionTrait, DbBackend, Statement},
 };
 
 #[derive(DeriveMigrationName)]
@@ -28,7 +28,7 @@ fn json_to_url(json: &str) -> Option<String> {
     Some(escaped.replace("\\\"", "\"").replace("\\\\", "\\"))
 }
 
-/// The non-null values of the `column` column of the `asset` table, by row index.
+/// The non-null values of the `column` column of the `asset` table, as text, by row index.
 async fn asset_values(
     manager: &SchemaManager<'_>,
     column: &str,
@@ -37,7 +37,10 @@ async fn asset_values(
         .get_connection()
         .query_all_raw(Statement::from_string(
             manager.get_database_backend(),
-            format!("SELECT idx, {column} FROM asset WHERE {column} IS NOT NULL"),
+            format!(
+                "SELECT idx, CAST({column} AS TEXT) AS {column} \
+                 FROM asset WHERE {column} IS NOT NULL"
+            ),
         ))
         .await?;
     rows.iter()
@@ -58,11 +61,17 @@ impl MigrationTrait for Migration {
             .await?;
 
         for (idx, url) in asset_values(manager, "reject_list_url").await? {
+            let json = Expr::val(url_to_json(&url));
+            let json = match manager.get_database_backend() {
+                // text isn't implicitly converted to JSON
+                DbBackend::Postgres => json.cast_as("json"),
+                _ => json,
+            };
             manager
                 .exec_stmt(
                     Query::update()
                         .table(Asset::Table)
-                        .value(Asset::RejectList, url_to_json(&url))
+                        .value(Asset::RejectList, json)
                         .and_where(Expr::col(Asset::Idx).eq(idx))
                         .to_owned(),
                 )

@@ -432,12 +432,22 @@ pub trait WalletOnline: WalletOffline {
     }
 
     fn broadcast_tx(&self, tx: BdkTransaction) -> Result<BdkTransaction, Error> {
+        self.try_broadcast_tx(tx).map_err(|(e, _)| e)
+    }
+
+    /// Broadcast a TX. On error, also tells whether it's known not to have reached the network.
+    fn try_broadcast_tx(&self, tx: BdkTransaction) -> Result<BdkTransaction, (Error, bool)> {
+        // what's needed to go on after broadcasting must be safe before
+        self.database().flush_files().map_err(|e| (e, true))?;
         let txid = tx.compute_txid().to_string();
         #[cfg(test)]
         if mock_broadcast_fail() {
-            return Err(Error::FailedBroadcast {
-                details: s!("mocked broadcast failure"),
-            });
+            return Err((
+                Error::FailedBroadcast {
+                    details: s!("mocked broadcast failure"),
+                },
+                true,
+            ));
         }
         let indexer = self.indexer();
         match indexer.broadcast(&tx) {
@@ -453,11 +463,11 @@ pub trait WalletOnline: WalletOffline {
                         if err_str.contains("min relay fee not met")
                             || err_str.contains("mempool min fee not met")
                         {
-                            return Err(Error::MinFeeNotMet { txid: txid.clone() });
+                            return Err((Error::MinFeeNotMet { txid: txid.clone() }, true));
                         } else if err_str.contains("Fee exceeds maximum configured")
                             || err_str.contains("max-fee-exceeded")
                         {
-                            return Err(Error::MaxFeeExceeded { txid: txid.clone() });
+                            return Err((Error::MaxFeeExceeded { txid: txid.clone() }, true));
                         }
                     }
                     #[cfg(feature = "electrum")]
@@ -466,26 +476,34 @@ pub trait WalletOnline: WalletOffline {
                         if err_str.contains("min relay fee not met")
                             || err_str.contains("mempool min fee not met")
                         {
-                            return Err(Error::MinFeeNotMet { txid: txid.clone() });
+                            return Err((Error::MinFeeNotMet { txid: txid.clone() }, true));
                         } else if err_str.contains("Fee exceeds maximum configured") {
-                            return Err(Error::MaxFeeExceeded { txid: txid.clone() });
+                            return Err((Error::MaxFeeExceeded { txid: txid.clone() }, true));
                         }
                     }
                     #[cfg(feature = "esplora")]
                     IndexerError::Esplora(ref e) => {
                         if let EsploraError::HttpResponse { message, .. } = e {
                             if message.contains("min relay fee not met") {
-                                return Err(Error::MinFeeNotMet { txid: txid.clone() });
+                                return Err((Error::MinFeeNotMet { txid: txid.clone() }, true));
                             } else if message.contains("Fee exceeds maximum configured") {
-                                return Err(Error::MaxFeeExceeded { txid: txid.clone() });
+                                return Err((Error::MaxFeeExceeded { txid: txid.clone() }, true));
                             }
                         }
                     }
                 }
-                if indexer.get_tx_confirmations(&txid)?.is_none() {
-                    return Err(Error::FailedBroadcast {
-                        details: e.to_string(),
-                    });
+                let refused = e.is_refusal();
+                if indexer
+                    .get_tx_confirmations(&txid)
+                    .map_err(|e| (e, false))?
+                    .is_none()
+                {
+                    return Err((
+                        Error::FailedBroadcast {
+                            details: e.to_string(),
+                        },
+                        refused,
+                    ));
                 }
                 Ok(tx)
             }
@@ -500,12 +518,55 @@ pub trait WalletOnline: WalletOffline {
         self.broadcast_signed_tx(txn, tx)
     }
 
+    /// Broadcast a TX of the wallet, recording it before, if the database keeps track of that (see
+    /// [`RgbLibDatabase::begin_broadcast`]), as `txn` is only committed after.
+    #[cfg(feature = "postgres")]
+    fn broadcast_recorded_tx(
+        &self,
+        txn: &DbTxn,
+        tx: BdkTransaction,
+    ) -> Result<BdkTransaction, Error> {
+        let txid = tx.compute_txid().to_string();
+        let previous = self.database().begin_broadcast(&tx)?;
+        let may_be_out = matches!(
+            previous,
+            OperationBroadcast::Attempted | OperationBroadcast::Accepted
+        );
+        if may_be_out && self.indexer().get_tx_confirmations(&txid)?.is_some() {
+            info!(self.logger(), "TX {txid} had already been broadcast");
+        } else if let Err((e, not_out)) = self.try_broadcast_tx(tx.clone()) {
+            // an earlier attempt may have reached another part of the network, so being refused
+            // now doesn't tell that the TX isn't out there
+            if not_out && !may_be_out {
+                self.database().broadcast_rejected(&txid)?;
+            }
+            return Err(e);
+        }
+        #[cfg(test)]
+        if mock_crash_after_broadcast() {
+            return Err(Error::Internal {
+                details: s!("simulated wallet crash after broadcasting"),
+            });
+        }
+        txn.broadcast_accepted(&txid);
+        Ok(tx)
+    }
+
+    #[cfg(not(feature = "postgres"))]
+    fn broadcast_recorded_tx(
+        &self,
+        _txn: &DbTxn,
+        tx: BdkTransaction,
+    ) -> Result<BdkTransaction, Error> {
+        self.broadcast_tx(tx)
+    }
+
     fn broadcast_signed_tx(
         &mut self,
         txn: &DbTxn,
         tx: BdkTransaction,
     ) -> Result<BdkTransaction, Error> {
-        let tx = self.broadcast_tx(tx)?;
+        let tx = self.broadcast_recorded_tx(txn, tx)?;
 
         // a TX with foreign inputs (e.g. an on-chain swap) is only accepted by BDK once it knows
         // the outputs they spend. The TX is on the network already, so failing to fetch them only
@@ -570,6 +631,8 @@ pub trait WalletOnline: WalletOffline {
             r#type: ActiveValue::Set(r#type),
             ..Default::default()
         })?;
+        #[cfg(feature = "postgres")]
+        txn.set_operation_psbt(OperationRecord::WalletTransaction(wt_idx), psbt)?;
         // an input already reserved by another operation keeps that reservation: only a drain,
         // which spends all the UTXOs of the wallet, selects one
         let reserved: HashSet<BdkOutPoint> = txn
@@ -1131,6 +1194,22 @@ pub trait WalletOnline: WalletOffline {
                 .exists()
                 || self.psbt_op_live_broadcast_blocks_fail(batch_transfer)?
                 || self.indexer().get_tx_confirmations(txid)?.is_some())
+        {
+            return Ok(TryFailBatchTransferOutcome::Denied);
+        }
+        // the TX of an operation that was interrupted while being broadcast may be on the network
+        // even if the indexer doesn't know it (yet): the operation has to be resumed. The ones with
+        // no transfer data (e.g. the RGB leg of a swap) are not ended by the wallet on its own and
+        // have their own rules
+        #[cfg(feature = "postgres")]
+        if batch_transfer.status == TransferStatus::Initiated
+            && !batch_transfer.incoming
+            && let Some(txid) = batch_transfer.txid.as_deref()
+            && self
+                .get_transfer_dir(txid)
+                .join(TRANSFER_DATA_FILE)
+                .exists()
+            && self.database().get_broadcast(txid)? == OperationBroadcast::Attempted
         {
             return Ok(TryFailBatchTransferOutcome::Denied);
         }
@@ -1900,6 +1979,8 @@ pub trait WalletOnline: WalletOffline {
         let sk = ed25519_from_seed(&seed);
         let digest = Self::ack_digest(transfer_id, ack, consignment_hash);
         let sig = hex::encode(sign_ed25519(&sk, &digest));
+        // the ACK has the TX released, after which the proxy may drop the consignment
+        self.database().flush_files()?;
         let proxy_client = ProxyClient::new(sender_proxy)?;
         let res = proxy_client.post_ack(transfer_id, ack, &sig)?;
         if let Some(err) = res.error {
@@ -2472,7 +2553,7 @@ pub trait WalletOnline: WalletOffline {
     /// Delete the validated copy of a received consignment
     fn delete_valid_consignment(&self, transfer: &DbTransfer) -> Result<(), Error> {
         let consignment_path = self.get_receive_consignment_path(transfer);
-        match fs::remove_file(self.get_receive_valid_consignment_path(&consignment_path)) {
+        match files::remove_file(&self.get_receive_valid_consignment_path(&consignment_path)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
@@ -3377,7 +3458,7 @@ pub trait WalletOnline: WalletOffline {
 
     /// Remove the receive dir of a discovered transfer that didn't get a local one (best-effort).
     fn remove_receive_dir(&self, receive_dir: &Path) {
-        match fs::remove_dir_all(receive_dir) {
+        match files::remove_dir_all(receive_dir) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => warn!(
@@ -7211,6 +7292,8 @@ pub trait WalletOnline: WalletOffline {
             ..Default::default()
         };
         let batch_transfer_idx = txn.set_batch_transfer(batch_transfer)?;
+        #[cfg(feature = "postgres")]
+        txn.set_operation_psbt(OperationRecord::BatchTransfer(batch_transfer_idx), psbt)?;
         let sender_pubkey_hex = match &info_contents.operation_secret_key {
             Some(seed) => {
                 let seed: [u8; 32] = seed.clone().try_into().map_err(|_| Error::Internal {
@@ -8389,7 +8472,10 @@ pub trait WalletOnline: WalletOffline {
             return Err(Error::SendCancelled);
         }
         let mark_send_cancelled = |details: &str| {
-            if let Err(e) = atomic_write(&send_cancelled_file, details.as_bytes()) {
+            // the send is not going to be committed, so the mark is saved now
+            if let Err(e) = atomic_write(&send_cancelled_file, details.as_bytes())
+                .and_then(|()| self.database().flush_files())
+            {
                 warn!(self.logger(), "Cannot mark the send as cancelled: {e}");
             }
         };
@@ -8416,6 +8502,8 @@ pub trait WalletOnline: WalletOffline {
             &transfer_dir.join(SIGNED_TX_FILE),
             hex::encode(&tx_bytes).as_bytes(),
         )?;
+        // from here on the recipients may obtain the consignments and the signed TX
+        self.database().flush_files()?;
 
         // sender operation key (one per operation, shared across all recipients)
         let seed: [u8; 32] = info_contents
@@ -9864,6 +9952,7 @@ pub(crate) fn swap_emit_consignments(
         let transfer_asset_id = transfer.contract_id().to_string();
         let path = swap_consignment_path(&base_dir, &transfer_asset_id);
         transfer.save_file(&path)?;
+        files::changed(&path);
         consignments.push(OnchainSwapConsignment {
             asset_id: transfer_asset_id,
             consignment: general_purpose::STANDARD.encode(fs::read(&path)?),
@@ -9911,6 +10000,7 @@ pub(crate) fn swap_emit_asset_history(
     fs::create_dir_all(&base_dir)?;
     let path = swap_history_path(&base_dir, &asset_id);
     history.save_file(&path)?;
+    files::changed(&path);
     let recipient_id = swap_history_recipient_id(swap_id, &asset_id);
     Ok(Some(OnchainSwapAssetHistory {
         asset_id,

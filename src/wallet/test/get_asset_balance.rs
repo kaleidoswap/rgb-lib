@@ -611,7 +611,7 @@ fn pending_incoming_past_u64() {
     let target_dir = target_dir_path.to_str().unwrap();
     restore_backup(backup_file, PASSWORD, target_dir).unwrap();
     wallet_data.data_dir = target_dir.to_string();
-    let mut copy_party = offline_party!(Wallet::new(wallet_data, keys).unwrap());
+    let mut copy_party = offline_party!(open_wallet(wallet_data, keys).unwrap());
     let online = copy_party.go_online(true, None);
     let mut copy_party = party!(copy_party.wallet, online);
 
