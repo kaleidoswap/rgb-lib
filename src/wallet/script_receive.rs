@@ -21,6 +21,10 @@ const SENDER_PROXY_TIMEOUT: Duration = Duration::from_secs(15);
 ///
 /// Save this handle with the application state. Resuming requires the original wallet
 /// directory or a wallet backup taken after the first script invoice or payment.
+/// The wallet stores a local proxy key in `script_proxy.key`. Unix builds enforce
+/// owner-only access. On other platforms, restrict the wallet and restore directories
+/// to the wallet account before use. For example, on Windows use a private directory
+/// with an inheritable ACL. The library does not configure or verify Windows ACLs.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ScriptInvoice {
     /// The invoice string, for the sender.
