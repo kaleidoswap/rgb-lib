@@ -155,6 +155,17 @@ pub enum Error {
         details: String,
     },
 
+    /// The database already holds a wallet, so it can't be initialized again
+    #[cfg(feature = "postgres")]
+    #[error("The database has already been initialized")]
+    DatabaseAlreadyInitialized,
+
+    /// The database holds no wallet: it has to be initialized explicitly before opening a wallet
+    /// on it
+    #[cfg(feature = "postgres")]
+    #[error("The database has not been initialized")]
+    DatabaseNotInitialized,
+
     /// Two proxy authentication key entries resolve to the same proxy URL
     #[error("Duplicate proxy authentication key: {details}")]
     DuplicateProxyAuthKey {
@@ -563,6 +574,14 @@ pub enum Error {
     #[error("Invalid precision: {details}")]
     InvalidPrecision {
         /// Error details
+        details: String,
+    },
+
+    /// The provided PostgreSQL connection settings are invalid
+    #[cfg(feature = "postgres")]
+    #[error("Invalid PostgreSQL config: {details}")]
+    InvalidPostgresConfig {
+        /// Error details, which never include the connection URL
         details: String,
     },
 
@@ -1045,6 +1064,14 @@ pub enum Error {
     /// Address reuse is not supported in the requested context
     #[error("Address reuse is not supported: {details}")]
     UnsupportedAddressReuse {
+        /// Error details
+        details: String,
+    },
+
+    /// The operation is not available for the wallet's database type
+    #[cfg(feature = "postgres")]
+    #[error("Unsupported operation for the database type: {details}")]
+    UnsupportedDatabaseOperation {
         /// Error details
         details: String,
     },

@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[cfg(feature = "postgres")]
+use crate::database::postgres::{StoreIdentity, open_store};
+
 // BDK file store of wallets created before the changeset moved into the rgb-lib DB
 #[cfg(feature = "bdk_file_store_migration")]
 pub(crate) const BDK_DB_NAME: &str = "bdk_db";
@@ -68,7 +71,7 @@ impl WalletManifest {
         Self {
             version: WALLET_MANIFEST_VERSION,
             bitcoin_network: wallet_data.bitcoin_network,
-            database_type: wallet_data.database_type.clone(),
+            database_type: wallet_data.database_type,
             max_allocations_per_utxo: wallet_data.max_allocations_per_utxo,
             supported_schemas: wallet_data.supported_schemas.clone(),
             allow_reckless_schemas: wallet_data.allow_reckless_schemas,
@@ -151,6 +154,7 @@ impl WalletManifest {
         // ordered so the root cause is reported ahead of what it derives: a changed witness
         // version also changes the account xpubs it produces
         check!(
+            database_type,
             master_fingerprint,
             witness_version,
             vanilla_keychain,
@@ -307,6 +311,56 @@ pub(crate) fn setup_rgb(
     }
     txn.commit()?;
     Ok(())
+}
+
+/// Where the database of a wallet being opened is.
+pub(crate) enum DatabaseConfig {
+    /// In SQLite, inside the wallet directory
+    Sqlite,
+    /// In PostgreSQL, reached with these settings
+    #[cfg(feature = "postgres")]
+    Postgres(PostgresConfig),
+}
+
+impl DatabaseConfig {
+    /// The config of a wallet whose database is of the `database_type` type, for the methods that
+    /// take no database settings.
+    pub(crate) fn without_settings(database_type: DatabaseType) -> Result<Self, Error> {
+        match database_type {
+            DatabaseType::Sqlite => Ok(Self::Sqlite),
+            #[cfg(feature = "postgres")]
+            DatabaseType::Postgres => Err(Error::UnsupportedDatabaseOperation {
+                details: s!(
+                    "a wallet stored in PostgreSQL is opened with new_postgres or load_postgres"
+                ),
+            }),
+        }
+    }
+
+    /// Set up the database of the wallet described by `manifest`, in `wallet_dir`.
+    pub(crate) fn setup(
+        &self,
+        wallet_dir: &Path,
+        #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] manifest: &WalletManifest,
+    ) -> Result<RgbLibDatabase, Error> {
+        match self {
+            Self::Sqlite => setup_db(wallet_dir),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(config) => {
+                // never let the wallet move to another database silently: a SQLite DB in the
+                // wallet directory means it was created on SQLite
+                if db_exists(wallet_dir) {
+                    return Err(Error::WalletSettingMismatch {
+                        setting: s!("database_type"),
+                        expected: format!("{:?}", DatabaseType::Sqlite),
+                        provided: format!("{:?}", DatabaseType::Postgres),
+                    });
+                }
+                let connection = open_store(config, &StoreIdentity::from(manifest))?;
+                RgbLibDatabase::new_for_wallet(connection, wallet_dir)
+            }
+        }
+    }
 }
 
 /// Whether the wallet directory already holds the wallet DB, i.e. the wallet already exists.
