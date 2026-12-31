@@ -551,6 +551,8 @@ pub trait WalletOffline: WalletBackup {
                 fs::copy(&src, tmp)?;
                 Ok(())
             })?;
+        } else {
+            files::changed(Path::new(&dst));
         }
         Ok(())
     }
@@ -2397,7 +2399,7 @@ pub trait WalletOffline: WalletBackup {
     /// is only logged, as the failure of the operation is what gets reported.
     fn discard_media_files(&self, paths: &[PathBuf]) {
         for path in paths {
-            if let Err(e) = fs::remove_file(path) {
+            if let Err(e) = files::remove_file(path) {
                 error!(self.logger(), "Cannot remove media file {path:?}: {e}");
             }
         }
@@ -2446,6 +2448,8 @@ pub trait WalletOffline: WalletBackup {
                 let digest = hex::encode(attachment.digest);
                 let media_path = self.media_dir().join(&digest);
                 if media_path.exists() {
+                    // it may have been put there by the user
+                    files::changed(&media_path);
                     continue;
                 }
                 match provided_map.get(&digest) {
@@ -4089,8 +4093,21 @@ pub(crate) fn swap_state_path(wallet_dir: &Path, swap_id: &str, file_name: &str)
     swap_consignment_dir(wallet_dir, swap_id).join(file_name)
 }
 
+/// Save the state of a swap, without waiting for a transaction to commit.
 #[cfg(feature = "_online")]
 pub(crate) fn swap_save_state<T: Serialize>(
+    wallet_dir: &Path,
+    swap_id: &str,
+    file_name: &str,
+    state: &T,
+) -> Result<(), Error> {
+    swap_write_state(wallet_dir, swap_id, file_name, state)?;
+    files::save_now(&swap_state_path(wallet_dir, swap_id, file_name))
+}
+
+/// Write the state of a swap, to be saved with the transaction in progress.
+#[cfg(feature = "_online")]
+pub(crate) fn swap_write_state<T: Serialize>(
     wallet_dir: &Path,
     swap_id: &str,
     file_name: &str,
@@ -4101,7 +4118,8 @@ pub(crate) fn swap_save_state<T: Serialize>(
         fs::create_dir_all(parent)?;
     }
     let serialized = serde_json::to_string(state).map_err(InternalError::from)?;
-    fs::write(path, serialized)?;
+    fs::write(&path, serialized)?;
+    files::changed(&path);
     Ok(())
 }
 
@@ -4118,8 +4136,9 @@ fn swap_load_free_btc_indexes(wallet_dir: &Path) -> Result<BTreeSet<u32>, Error>
 #[cfg(feature = "_online")]
 fn swap_save_free_btc_indexes(wallet_dir: &Path, free: &BTreeSet<u32>) -> Result<(), Error> {
     let serialized = serde_json::to_string(free).map_err(InternalError::from)?;
-    fs::write(wallet_dir.join(SWAP_FREE_BTC_INDEXES_FILE), serialized)?;
-    Ok(())
+    let path = wallet_dir.join(SWAP_FREE_BTC_INDEXES_FILE);
+    fs::write(&path, serialized)?;
+    files::save_now(&path)
 }
 
 /// Whether nothing beyond the offer was ever produced for a swap, so no transaction can pay it.

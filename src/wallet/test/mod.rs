@@ -277,6 +277,8 @@ thread_local! {
     pub(crate) static MOCK_SPV_ONLY: RefCell<bool> = const { RefCell::new(false) };
     pub(crate) static MOCK_CHAIN_TXS: RefCell<HashMap<String, (BdkTransaction, u32)>> = RefCell::new(HashMap::new());
     pub(crate) static MOCK_LOCAL_VERSION: RefCell<Option<String>> = const { RefCell::new(None) };
+    #[cfg(feature = "postgres")]
+    pub(crate) static MOCK_CRASH_AFTER_BROADCAST: RefCell<bool> = const { RefCell::new(false) };
     pub(crate) static MOCK_SEND_END_CRASH: RefCell<Option<()>> = const { RefCell::new(None) };
     pub(crate) static MOCK_SPAM_RECIPIENT_ASSIGNMENTS: RefCell<Option<(u16, u64)>> = const { RefCell::new(None) };
     pub(crate) static MOCK_SPAM_HIDDEN_SPENDS: RefCell<Option<()>> = const { RefCell::new(None) };
@@ -719,6 +721,11 @@ pub fn mock_broadcast_fail() -> bool {
     })
 }
 
+#[cfg(all(feature = "postgres", feature = "_online"))]
+pub fn mock_crash_after_broadcast() -> bool {
+    MOCK_CRASH_AFTER_BROADCAST.take()
+}
+
 #[cfg(feature = "_online")]
 pub fn mock_send_end_crash() -> bool {
     if MOCK_SEND_END_CRASH.take().is_none() {
@@ -736,7 +743,7 @@ mod utils;
 pub(crate) use utils::anvil::*;
 #[cfg(feature = "_online")]
 pub(crate) use utils::chain::*;
-pub(crate) use utils::{api::*, helpers::*};
+pub(crate) use utils::{api::*, backend::*, helpers::*};
 
 // API tests
 #[cfg(feature = "electrum")]
@@ -820,6 +827,8 @@ mod multisig;
 mod new;
 #[cfg(feature = "electrum")]
 mod onchain_swap;
+#[cfg(feature = "postgres")]
+mod postgres;
 #[cfg(feature = "electrum")]
 mod refresh;
 #[cfg(feature = "electrum")]

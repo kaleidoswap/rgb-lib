@@ -155,6 +155,17 @@ pub enum Error {
         details: String,
     },
 
+    /// The database already holds a wallet, so it can't be initialized again
+    #[cfg(feature = "postgres")]
+    #[error("The database has already been initialized")]
+    DatabaseAlreadyInitialized,
+
+    /// The database holds no wallet: it has to be initialized explicitly before opening a wallet
+    /// on it
+    #[cfg(feature = "postgres")]
+    #[error("The database has not been initialized")]
+    DatabaseNotInitialized,
+
     /// Two proxy authentication key entries resolve to the same proxy URL
     #[error("Duplicate proxy authentication key: {details}")]
     DuplicateProxyAuthKey {
@@ -563,6 +574,14 @@ pub enum Error {
     #[error("Invalid precision: {details}")]
     InvalidPrecision {
         /// Error details
+        details: String,
+    },
+
+    /// The provided PostgreSQL connection settings are invalid
+    #[cfg(feature = "postgres")]
+    #[error("Invalid PostgreSQL config: {details}")]
+    InvalidPostgresConfig {
+        /// Error details, which never include the connection URL
         details: String,
     },
 
@@ -1034,6 +1053,14 @@ pub enum Error {
         schema_id: String,
     },
 
+    /// The wallet has no operation with the given ID
+    #[cfg(feature = "postgres")]
+    #[error("Unknown wallet operation: {operation_id}")]
+    UnknownWalletOperation {
+        /// Operation ID
+        operation_id: String,
+    },
+
     /// The PSBT is not of an operation that the wallet has begun: one begun as a dry run doesn't
     /// count, as that saves nothing
     #[error("Unknown transfer: {txid}")]
@@ -1045,6 +1072,14 @@ pub enum Error {
     /// Address reuse is not supported in the requested context
     #[error("Address reuse is not supported: {details}")]
     UnsupportedAddressReuse {
+        /// Error details
+        details: String,
+    },
+
+    /// The operation is not available for the wallet's database type
+    #[cfg(feature = "postgres")]
+    #[error("Unsupported operation for the database type: {details}")]
+    UnsupportedDatabaseOperation {
         /// Error details
         details: String,
     },
@@ -1205,6 +1240,24 @@ pub(crate) enum IndexerError {
     #[cfg(feature = "esplora_validation")]
     #[error("Esplora error: {0}")]
     Esplora(#[from] EsploraError),
+}
+
+#[cfg(feature = "_online")]
+impl IndexerError {
+    /// Whether, for a TX being broadcast, this is the answer of a node that has refused it, rather
+    /// than an error that leaves unknown whether it got there.
+    pub(crate) fn is_refusal(&self) -> bool {
+        match self {
+            #[cfg(feature = "bitcoind_validation")]
+            Self::Bitcoind(e) => {
+                matches!(e, BitcoindRpcError::JsonRpc(BitcoindJsonRpcError::Rpc(_)))
+            }
+            #[cfg(feature = "electrum_validation")]
+            Self::Electrum(e) => matches!(e, ElectrumError::Protocol(_)),
+            #[cfg(feature = "esplora_validation")]
+            Self::Esplora(e) => matches!(e, EsploraError::HttpResponse { status: 400, .. }),
+        }
+    }
 }
 
 #[cfg(feature = "wallet")]

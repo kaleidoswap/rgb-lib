@@ -223,7 +223,7 @@ fn get_test_wallet_raw_in(
     max_allocations_per_utxo: Option<u32>,
     bitcoin_network: BitcoinNetwork,
 ) -> Wallet {
-    let wallet = Wallet::new(
+    let wallet = open_wallet(
         WalletData {
             data_dir: data_dir.to_string(),
             bitcoin_network,
@@ -307,7 +307,7 @@ pub(crate) fn get_reusing_party_unfunded(vanilla: bool, colored: bool) -> Single
     let mut wallet_data = get_test_wallet_data(&get_test_data_dir_string());
     wallet_data.address_reuse_vanilla = vanilla;
     wallet_data.address_reuse_colored_auto = colored;
-    let mut wallet = Wallet::new(wallet_data, SinglesigKeys::from_keys(&keys, None)).unwrap();
+    let mut wallet = open_wallet(wallet_data, SinglesigKeys::from_keys(&keys, None)).unwrap();
     let online = wallet.go_online(test_go_online_options(None)).unwrap();
     party!(wallet, online)
 }
@@ -1195,8 +1195,8 @@ pub(crate) fn test_get_wallet_dir(wallet: &Wallet) -> std::path::PathBuf {
 pub(crate) fn restart_party(party: SinglesigParty) -> SinglesigParty {
     let wallet_data = party.wallet.get_wallet_data();
     let keys = party.wallet.get_keys();
-    drop(party);
-    let mut wallet = Wallet::new(wallet_data, keys).expect("wallet recreate failed");
+    close_wallet(party.wallet);
+    let mut wallet = open_wallet(wallet_data, keys).expect("wallet recreate failed");
     let online = wallet
         .go_online(test_go_online_options(None))
         .expect("go_online after recreate failed");

@@ -102,6 +102,8 @@ where
     tmp_file.sync_all()?;
     drop(tmp_file);
     fs::rename(&tmp, path)?;
+    #[cfg(feature = "wallet")]
+    files::changed(path);
     // fsync the parent directory so the rename entry itself is durable (a no-op on Windows, where
     // a directory can't be opened as a file: the data is already fsynced and only the durability
     // of the rename across a power loss is left to the filesystem)

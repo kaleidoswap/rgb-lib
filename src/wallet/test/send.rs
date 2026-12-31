@@ -14207,6 +14207,8 @@ fn broadcast_legacy_signed_psbt() {
     // a transfer created by a previous version, which saved the signed PSBT, is still broadcast
     fs::remove_file(&signed_tx_path).unwrap();
     fs::write(&signed_psbt_path, &signed_psbt).unwrap();
+    files::changed(&signed_tx_path);
+    files::changed(&signed_psbt_path);
     rcv_party.wait_for_refresh(None);
     party.wait_for_refresh(Some(asset_id));
     assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::WaitingConfirmations));

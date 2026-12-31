@@ -2,6 +2,7 @@
 
 use sea_orm::entity::prelude::*;
 
+use crate::database::columns::impl_model;
 use crate::database::enums::TransferStatus;
 
 #[derive(Copy, Clone, Default, Debug, DeriveEntity)]
@@ -13,7 +14,7 @@ impl EntityName for Entity {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, DeriveModel, DeriveActiveModel, Eq)]
+#[derive(Clone, Debug, PartialEq, DeriveActiveModel, Eq)]
 pub struct Model {
     pub idx: i32,
     pub txid: Option<String>,
@@ -27,6 +28,20 @@ pub struct Model {
     pub broadcast_deadline: Option<i64>,
     pub retention_deadline: Option<i64>,
 }
+
+impl_model!(
+    idx => Idx,
+    txid => Txid,
+    status => Status,
+    created_at => CreatedAt,
+    updated_at => UpdatedAt,
+    expiration => Expiration,
+    min_confirmations => MinConfirmations,
+    incoming => Incoming,
+    operation_secret_key => OperationSecretKey,
+    broadcast_deadline => BroadcastDeadline,
+    retention_deadline => RetentionDeadline,
+);
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveColumn)]
 pub enum Column {
