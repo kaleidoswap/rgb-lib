@@ -149,6 +149,29 @@ struct RefusedTransfer {
     donation: Option<String>,
 }
 
+// find_payments already matches the script at this output. Keep the lookup
+// fallible here too, independently of how the matcher selects payments.
+fn witness_payment(seal: PaymentSeal, outputs: &[TxOut]) -> Option<(u32, u64)> {
+    let vout = seal.vout()?;
+    let output = outputs.get(vout as usize)?;
+    Some((vout, output.value.to_sat()))
+}
+
+#[test]
+fn witness_payment_requires_an_existing_output() {
+    let output = TxOut {
+        value: BdkAmount::from_sat(1000),
+        script_pubkey: ScriptBuf::new(),
+    };
+    let outputs = [output];
+    assert_eq!(
+        witness_payment(PaymentSeal::WitnessVout(0), &outputs),
+        Some((0, 1000))
+    );
+    assert_eq!(witness_payment(PaymentSeal::WitnessVout(1), &outputs), None);
+    assert_eq!(witness_payment(PaymentSeal::WitnessVout(0), &[]), None);
+}
+
 /// Only refuse a definitive failure. The validation layer distinguishes an invalid
 /// consignment from a resolver failure (Network). All other errors, including
 /// unconfirmed history and pending claims, must leave the transfer on the proxy.
@@ -430,11 +453,9 @@ impl Wallet {
             donation = Self::donation_signed_tx(tx)
                 .is_some()
                 .then(|| general_purpose::STANDARD.encode(&bytes));
-            let vout = payment
-                .payment_seal
-                .vout()
-                .ok_or(InternalError::Unexpected)?;
-            let amount_sat = tx.output[vout as usize].value.to_sat();
+            let Some((vout, amount_sat)) = witness_payment(payment.payment_seal, &tx.output) else {
+                refuse!("the payment seal does not name a witness output");
+            };
             (payment.bundle.witness_id(), vout, amount_sat)
         };
         if !sender_proxies.contains(&sender_proxy) {
