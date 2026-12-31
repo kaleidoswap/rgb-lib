@@ -182,8 +182,24 @@ fn success() {
     assert!(!s.broadcast(&txid));
     assert_eq!(s.received(), transfer);
 
-    // what the caller saves is enough to go on after a restart
+    // The application persists a handle, and only this wallet can resume it.
     let saved = serde_json::to_string(&(&s.invoice, &transfer)).unwrap();
+    assert!(!saved.contains("secret_key"));
+    assert!(!format!("{transfer:?}").contains(&transfer.consignment));
+    assert!(!format!("{:?}", s.fetch()).contains(&transfer.consignment));
+    assert!(
+        s.sender
+            .wallet
+            .fetch_script_transfer(
+                s.sender.online,
+                &s.invoice,
+                &s.expected,
+                MIN_SAT,
+                MIN_CONFIRMATIONS,
+                &TRANSPORT_ENDPOINTS,
+            )
+            .is_err()
+    );
     let (invoice, transfer): (ScriptInvoice, ScriptTransfer) =
         serde_json::from_str(&saved).unwrap();
     s.invoice = invoice;
@@ -262,13 +278,16 @@ fn wrong_donation_is_handed_over() {
     let mut s = setup();
 
     let txid = s.pay(AMOUNT_SMALL - 1, MIN_SAT, true);
+    let refused = s.fetch();
+    let debug = format!("{refused:?}");
     let ScriptReceive::Refused {
         donation: Some(consignment),
         ..
-    } = s.fetch()
+    } = refused
     else {
         panic!("expected a refused donation");
     };
+    assert!(!debug.contains(&consignment));
     ReceivedConsignment::from_base64(&consignment, txid, 1).unwrap();
     // it doesn't hold the invoice
     assert_eq!(s.fetch(), ScriptReceive::Waiting);
@@ -366,6 +385,20 @@ fn unsafe_history_is_not_acked() {
         )
         .unwrap();
     s.pay(AMOUNT_SMALL, MIN_SAT, false);
+
+    // A resolver outage must not NACK or delete this payment. The same
+    // consignment must still be available after witness lookups recover.
+    MOCK_SPV_ONLY.replace(true);
+    let unavailable = s.receiver.wallet.fetch_script_transfer(
+        s.receiver.online,
+        &s.invoice,
+        &s.expected,
+        MIN_SAT,
+        MIN_CONFIRMATIONS,
+        &TRANSPORT_ENDPOINTS,
+    );
+    MOCK_SPV_ONLY.replace(false);
+    assert_matches!(unavailable, Err(Error::Network { .. }));
 
     let deep = s.receiver.wallet.fetch_script_transfer(
         s.receiver.online,

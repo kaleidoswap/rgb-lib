@@ -13,6 +13,8 @@ pub(crate) mod offline;
 pub(crate) mod online;
 pub mod rust_only;
 #[cfg(feature = "_online")]
+mod script_key;
+#[cfg(feature = "_online")]
 pub mod script_receive;
 #[cfg(feature = "_online")]
 pub mod script_send;

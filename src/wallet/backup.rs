@@ -888,7 +888,14 @@ pub(crate) fn unzip(zip_path: &PathBuf, path_out: &Path, logger: &Logger) -> Res
                 debug!(logger, "creating parent dir {}", p.display());
                 fs::create_dir_all(p)?;
             }
-            let mut outfile = fs::File::create(&outpath)?;
+            let mut options = fs::File::options();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            if outpath.ends_with(core::SCRIPT_PROXY_KEY_FILE) {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut outfile = options.open(&outpath)?;
             io::copy(&mut file, &mut outfile)?;
         }
     }

@@ -1666,8 +1666,9 @@ fn script_payment_success() {
     let invoice = recipient.witness_receive().invoice;
     let (payment, op, tx) = prepare_script_payment(&mut maker, &locked, &invoice);
     // what the caller saves is enough to go on after a restart
-    let payment: ScriptPayment =
-        serde_json::from_str(&serde_json::to_string(&payment).unwrap()).unwrap();
+    let saved = serde_json::to_string(&payment).unwrap();
+    assert!(!saved.contains("secret_key"));
+    let payment: ScriptPayment = serde_json::from_str(&saved).unwrap();
     let online = maker.party_online();
     let txid = tx.compute_txid().to_string();
     let ack = |maker: &SinglesigParty| {
@@ -1895,6 +1896,20 @@ fn script_payment_checks() {
             .post_script_payment(online, &payment, &op, &unsigned, &PROXY_ENDPOINT),
         Err(Error::InvalidPsbt { .. })
     );
+    // A non-empty but invalid witness on either the fee or HTLC input
+    // must be rejected before the proxy is contacted.
+    for i in 0..tx.input.len() {
+        let mut invalid = tx.clone();
+        invalid.input[i].witness.clear();
+        invalid.input[i].witness.push([0u8; 64]);
+        assert_matches!(
+            maker
+                .wallet
+                .post_script_payment(online, &payment, &op, &invalid, &PROXY_ENDPOINT),
+            Err(Error::InvalidPsbt { .. })
+        );
+    }
+    assert!(maker.wallet.psbt_op_posted(&op).unwrap().1.is_none());
     // a payment to someone else's invoice
     let (elsewhere, ..) = {
         let invoice = recipient.witness_receive().invoice;
@@ -2081,6 +2096,16 @@ fn script_payment_backup() {
     wallet_data.data_dir = tmp.path().join("recovered").to_string_lossy().into_owned();
     restore_backup(latest.to_str().unwrap(), PASSWORD, &wallet_data.data_dir).unwrap();
     let mut restored = Wallet::new(wallet_data, keys).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for wallet in [&maker.wallet, &restored] {
+            let path = wallet
+                .wallet_dir()
+                .join(crate::wallet::core::SCRIPT_PROXY_KEY_FILE);
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
+    }
     let online = restored.go_online(test_go_online_options(None)).unwrap();
     assert_matches!(
         restored.psbt_op_abort(online, &op),
@@ -2212,6 +2237,50 @@ fn script_payment_released_then_expired() {
 
 #[cfg(feature = "electrum")]
 #[test]
+#[parallel]
+fn script_payment_prepare_failure_is_recoverable() {
+    initialize();
+    let mut sender = get_funded_party!();
+    let mut maker = funded_party_with_fee_utxos();
+    let mut recipient = get_empty_party!();
+    let locked = lock_in_htlc(&mut sender, None);
+    accept_htlc_lock(&mut maker, &locked);
+    let invoice = recipient.witness_receive().invoice;
+    let (payment, op, tx) = prepare_script_payment(&mut maker, &locked, &invoice);
+    let online = maker.party_online();
+    let (_server, _mock, endpoint) = proxy_failing("ack.prepare", false, -104);
+    assert_matches!(
+        maker
+            .wallet
+            .post_script_payment(online, &payment, &op, &tx, &endpoint),
+        Err(Error::OperationNotFound)
+    );
+    assert!(
+        maker
+            .wallet
+            .psbt_op_posted(&op)
+            .unwrap()
+            .1
+            .unwrap()
+            .preparing
+    );
+    assert_matches!(
+        maker.wallet.psbt_op_abort(online, &op),
+        Err(Error::InvalidPsbtOperationStatus { .. })
+    );
+    assert_eq!(
+        maker
+            .wallet
+            .revoke_script_payment(online, &payment, &op, &endpoint)
+            .unwrap(),
+        ScriptPaymentRevocation::Revoked
+    );
+    assert!(maker.wallet.psbt_op_posted(&op).unwrap().1.is_none());
+    maker.wallet.psbt_op_abort(online, &op).unwrap();
+}
+
+#[cfg(feature = "electrum")]
+#[test]
 #[serial]
 fn script_payment_unknown_until_confirmed_conflict() {
     initialize();
@@ -2226,7 +2295,7 @@ fn script_payment_unknown_until_confirmed_conflict() {
         &recipient.witness_receive().invoice,
         (now().unix_timestamp() - 600) as u64,
     );
-    // Simulate a crash around ack.prepare. The proxy has no record of the payment.
+    // Simulate a crash at delivery. The proxy has no record of the payment.
     maker
         .wallet
         .psbt_op_mark_posted(
@@ -2235,10 +2304,24 @@ fn script_payment_unknown_until_confirmed_conflict() {
                 transfer_id: payment.transfer_id(),
                 proxy_url: PROXY_URL.to_owned(),
                 deadline: 1,
+                preparing: false,
                 released: false,
             },
         )
         .unwrap();
+    // Even a failed retry must not downgrade an earlier publication.
+    let mut retry = maker.wallet.psbt_op_posted(&op).unwrap().1.unwrap();
+    retry.preparing = true;
+    maker.wallet.psbt_op_mark_posted(&op, retry).unwrap();
+    assert!(
+        !maker
+            .wallet
+            .psbt_op_posted(&op)
+            .unwrap()
+            .1
+            .unwrap()
+            .preparing
+    );
     let online = maker.party_online();
     assert_eq!(
         maker

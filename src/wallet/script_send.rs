@@ -21,9 +21,13 @@ use super::online::{
     invoice_expiration_margin, sender_proxy_retention_grace,
 };
 use super::rust_only::ExpectedTransfer;
+use super::script_key::{Role, ScriptKey};
 use super::*;
 
 /// The payment of an RGB invoice, created by [`Wallet::script_payment`].
+///
+/// Save this handle with the application state. Resuming requires the original wallet
+/// directory or a wallet backup taken after the first script invoice or payment.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ScriptPayment {
     /// The (witness) recipient ID of the invoice.
@@ -40,7 +44,7 @@ pub struct ScriptPayment {
     recipient_pubkey: [u8; 32],
     encryption: Encryption,
     transport_endpoints: Vec<String>,
-    secret_key: [u8; 32],
+    key: ScriptKey,
 }
 
 impl fmt::Debug for ScriptPayment {
@@ -60,8 +64,8 @@ impl ScriptPayment {
         script_buf_from_recipient_id(self.recipient_id.clone())?.ok_or(Error::InvalidRecipientID)
     }
 
-    fn sender_key(&self) -> ed25519_dalek::SigningKey {
-        ed25519_from_seed(&self.secret_key)
+    fn sender_key(&self, wallet: &Wallet) -> Result<ed25519_dalek::SigningKey, Error> {
+        self.key.open(wallet, Role::Payment, &self.recipient_id)
     }
 
     fn recipient(&self, vout: u32, amount_sat: u64) -> LocalRecipient {
@@ -91,10 +95,7 @@ impl ScriptPayment {
 
     pub(crate) fn transfer_id(&self) -> String {
         let invoice_id = invoice_id(&self.recipient_id, &hex::encode(self.recipient_pubkey));
-        transfer_id(
-            &invoice_id,
-            &hex::encode(self.sender_key().verifying_key().to_bytes()),
-        )
+        transfer_id(&invoice_id, &hex::encode(self.key.public_key))
     }
 }
 
@@ -121,6 +122,37 @@ pub enum ScriptPaymentRevocation {
     Released,
     /// The sender's proxy doesn't know the payment, see [`ScriptPaymentAck::Unknown`].
     Unknown,
+}
+
+/// Check the actual final scripts, including the wallet's fee inputs, using the
+/// prevouts committed to by the saved PSBT. Never trust a pre-filled final field.
+fn verify_script_payment_inputs(colored_psbt: &str, tx: &BdkTransaction) -> Result<(), Error> {
+    let invalid = || Error::InvalidPsbt {
+        details: s!("missing prevout or invalid final script for script payment"),
+    };
+    let mut psbt = Psbt::from_str(colored_psbt).map_err(|_| invalid())?;
+    if tx.input.is_empty() || tx.input.len() != psbt.inputs.len() {
+        return Err(invalid());
+    }
+    for (input, txin) in psbt.inputs.iter_mut().zip(&tx.input) {
+        if txin.script_sig.is_empty() && txin.witness.is_empty() {
+            return Err(invalid());
+        }
+        // Check the output index before passing a non-witness UTXO to the interpreter.
+        if input.witness_utxo.is_none() {
+            let prevout = txin.previous_output;
+            let prev = input.non_witness_utxo.as_ref().ok_or_else(invalid)?;
+            if prev.compute_txid() != prevout.txid
+                || prev.output.get(prevout.vout as usize).is_none()
+            {
+                return Err(invalid());
+            }
+        }
+        input.final_script_sig = Some(txin.script_sig.clone());
+        input.final_script_witness = Some(txin.witness.clone());
+    }
+    bdk_wallet::miniscript::psbt::interpreter_check(&psbt, &Secp256k1::verification_only())
+        .map_err(|_| invalid())
 }
 
 impl Wallet {
@@ -208,7 +240,7 @@ impl Wallet {
             });
         }
 
-        let secret_key = gen_ed25519();
+        let (key, secret_key) = ScriptKey::new(self, Role::Payment, &data.recipient_id)?;
         let derived = derive_shared(&secret_key, &verifying_key_from_bytes(&recipient_pubkey)?)?;
         Ok(ScriptPayment {
             recipient_id: data.recipient_id,
@@ -219,7 +251,7 @@ impl Wallet {
             recipient_pubkey,
             encryption: data.encryption,
             transport_endpoints,
-            secret_key: secret_key.to_bytes(),
+            key,
         })
     }
 
@@ -230,6 +262,10 @@ impl Wallet {
     /// payment only with the same one. Whatever the error, the recipient may have got the
     /// consignment: before giving the payment up, [revoke](Wallet::revoke_script_payment) it. Until
     /// then the operation can't be aborted.
+    ///
+    /// Inputs must preserve the prepared txid and have final scripts verifiable by
+    /// Miniscript against the prevouts supplied at preparation. This does not check
+    /// chain state, relay policy or whether a timelock has matured.
     ///
     /// Returns the UNIX timestamp until which a recipient that ACKed may retrieve the TX.
     /// The operation has to expire at least 5 minutes after it. A recipient holding the TX
@@ -255,11 +291,7 @@ impl Wallet {
                 details: format!("operation {operation_id} is not the prepared one of TX {txid}"),
             });
         }
-        if signed_tx.input.iter().any(|input| input.witness.is_empty()) {
-            return Err(Error::InvalidPsbt {
-                details: s!("the TX is not fully signed"),
-            });
-        }
+        verify_script_payment_inputs(&operation.colored_psbt, signed_tx)?;
         let script_pubkey = payment.script_pubkey()?;
         let vout = match operation.allocations.as_slice() {
             [allocation]
@@ -284,7 +316,7 @@ impl Wallet {
             });
         };
 
-        let sender_sk = payment.sender_key();
+        let sender_sk = payment.sender_key(self)?;
         let sender_pubkey = hex::encode(sender_sk.verifying_key().to_bytes());
         let recipient_vk = verifying_key_from_bytes(&payment.recipient_pubkey)?;
         let derived = derive_shared(&sender_sk, &recipient_vk)?;
@@ -338,15 +370,16 @@ impl Wallet {
         let retention_deadline = payment
             .expiration_timestamp
             .saturating_add(u64::from(sender_proxy_retention_grace(&sender_proxy_url)?));
-        self.psbt_op_mark_posted(
-            operation_id,
-            rust_only::PsbtOpPosted {
-                transfer_id: payment.transfer_id(),
-                proxy_url: sender_proxy_url.clone(),
-                deadline: retention_deadline,
-                released: false,
-            },
-        )?;
+        // Reserve this payment before uploading the TX. A lost prepare response
+        // still needs ack.clean, but the consignment cannot have been sent yet.
+        let mut posted = rust_only::PsbtOpPosted {
+            transfer_id: payment.transfer_id(),
+            proxy_url: sender_proxy_url.clone(),
+            deadline: retention_deadline,
+            preparing: true,
+            released: false,
+        };
+        self.psbt_op_mark_posted(operation_id, posted.clone())?;
         let prepared = ProxyClient::new(&sender_proxy_url)?.prepare_ack(
             transfer_data,
             &expiration,
@@ -356,6 +389,13 @@ impl Wallet {
         )?;
         if let Some(err) = prepared.error {
             return Err(map_proxy_error(err));
+        }
+
+        // The proxy returns false for a successful, idempotent retry.
+        if prepared.result.is_none() {
+            return Err(Error::Proxy {
+                details: s!("ack.prepare not confirmed"),
+            });
         }
 
         let transfer_dir = tempfile::tempdir()?;
@@ -372,6 +412,9 @@ impl Wallet {
                     })?;
             self.get_asset_medias(&txn, asset.media_idx, None)?
         };
+        // Persist the point of no return before the first possible delivery.
+        posted.preparing = false;
+        self.psbt_op_mark_posted(operation_id, posted)?;
         self.post_transfer_data(
             &mut vec![payment.recipient(vout, output.value.to_sat())],
             transfer_dir.path().to_path_buf(),
@@ -406,7 +449,7 @@ impl Wallet {
         let res = get_ack_signed(
             &client,
             std::slice::from_ref(&transfer_id),
-            &payment.sender_key(),
+            &payment.sender_key(self)?,
         )?;
         if let Some(err) = res.error {
             return match map_proxy_error(err) {
@@ -474,7 +517,7 @@ impl Wallet {
         match clean_ack_signed(
             &client,
             std::slice::from_ref(&transfer_id),
-            &payment.sender_key(),
+            &payment.sender_key(self)?,
         )? {
             CleanAckOutcome::Revoked => {}
             CleanAckOutcome::Released => {
@@ -486,7 +529,9 @@ impl Wallet {
                 if self.indexer().get_tx_confirmations(&txid)?.is_some() {
                     return Ok(ScriptPaymentRevocation::Released);
                 }
-                if posted.is_some() {
+                // Only a first attempt interrupted before delivery can be
+                // cleared on an explicit "not found". A transport error propagates.
+                if posted.is_some_and(|p| !p.preparing) {
                     return Ok(ScriptPaymentRevocation::Unknown);
                 }
             }

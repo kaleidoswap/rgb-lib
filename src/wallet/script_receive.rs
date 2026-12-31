@@ -11,12 +11,16 @@
 
 use super::online::{client_retention_grace, min_sender_retention_grace};
 use super::rust_only::ExpectedTransfer;
+use super::script_key::{Role, ScriptKey};
 use super::*;
 
 /// How long to wait for the sender's proxy, which the sender chose.
 const SENDER_PROXY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// An invoice paying a script, created by [`Wallet::script_invoice`].
+///
+/// Save this handle with the application state. Resuming requires the original wallet
+/// directory or a wallet backup taken after the first script invoice or payment.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ScriptInvoice {
     /// The invoice string, for the sender.
@@ -27,9 +31,7 @@ pub struct ScriptInvoice {
     pub transport_endpoints: Vec<String>,
     /// UNIX timestamp of the invoice expiration.
     pub expiration_timestamp: u64,
-    /// Seed of the invoice's Ed25519 key. It can't move funds, but reads and answers the transfers
-    /// to the invoice.
-    pub secret_key: [u8; 32],
+    key: ScriptKey,
 }
 
 impl fmt::Debug for ScriptInvoice {
@@ -42,7 +44,7 @@ impl fmt::Debug for ScriptInvoice {
 }
 
 /// A transfer paying a [`ScriptInvoice`], validated but not ACKed yet.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptTransfer {
     /// The transfer consignment, base64-encoded.
     pub consignment: String,
@@ -64,7 +66,7 @@ pub struct ScriptTransfer {
 }
 
 /// What [`Wallet::fetch_script_transfer`] found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ScriptReceive {
     /// No transfer to the invoice yet.
     Waiting,
@@ -82,12 +84,37 @@ pub enum ScriptReceive {
     Received(Box<ScriptTransfer>),
 }
 
+impl fmt::Debug for ScriptTransfer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScriptTransfer")
+            .field("txid", &self.txid)
+            .field("vout", &self.vout)
+            .field("donation", &self.donation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for ScriptReceive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Waiting => f.write_str("Waiting"),
+            Self::Refused { donation, .. } => f
+                .debug_struct("Refused")
+                .field("donation", &donation.is_some())
+                .finish_non_exhaustive(),
+            Self::Received(transfer) => f.debug_tuple("Received").field(transfer).finish(),
+        }
+    }
+}
+
 struct RefusedTransfer {
     reason: String,
     donation: Option<String>,
 }
 
-/// Whether the error is about the transfer itself, so that checking it again can't succeed.
+/// Only refuse a definitive failure. The validation layer distinguishes an invalid
+/// consignment from a resolver failure (Network). All other errors, including
+/// unconfirmed history and pending claims, must leave the transfer on the proxy.
 fn refuses_transfer(error: &Error) -> bool {
     matches!(
         error,
@@ -145,8 +172,8 @@ impl Wallet {
         let beneficiary =
             XChainNet::with(self.chain_net(), beneficiary_from_script_buf(script_pubkey));
         let recipient_id = beneficiary.to_string();
-        let secret_key = gen_ed25519();
-        let public_key = secret_key.verifying_key().to_bytes();
+        let (key, _) = ScriptKey::new(self, Role::Invoice, &recipient_id)?;
+        let public_key = key.public_key;
         let mut builder = RgbInvoiceBuilder::new(beneficiary)
             .set_schema(expected.asset_schema.into())
             .set_contract(contract_id)
@@ -178,7 +205,7 @@ impl Wallet {
             recipient_id,
             transport_endpoints,
             expiration_timestamp,
-            secret_key: secret_key.to_bytes(),
+            key,
         })
     }
 
@@ -245,18 +272,20 @@ impl Wallet {
     ) -> Result<ScriptReceive, Error> {
         self.check_online(online)?;
         let sender_proxies = self.convert_transport_endpoints(sender_proxies)?;
-        let public_key = ed25519_from_seed(&invoice.secret_key)
-            .verifying_key()
-            .to_bytes();
+        let key = invoice
+            .key
+            .open(self, Role::Invoice, &invoice.recipient_id)?;
+        let public_key = invoice.key.public_key;
         let invoice_id = invoice_id(&invoice.recipient_id, &hex::encode(public_key));
         for proxy_url in self.convert_transport_endpoints(&invoice.transport_endpoints)? {
             let Some((transfer_id, posted)) =
-                self.find_invoice_transfer(&proxy_url, &invoice_id, &invoice.secret_key)?
+                self.find_invoice_transfer(&proxy_url, &invoice_id, key.as_bytes())?
             else {
                 continue;
             };
             let checked = self.check_script_transfer(
-                invoice,
+                &invoice.recipient_id,
+                key.as_bytes(),
                 expected,
                 min_amount_sat,
                 min_confirmations,
@@ -283,7 +312,7 @@ impl Wallet {
                     &transfer_id,
                     false,
                     &posted.consignment_hash,
-                    &invoice.secret_key,
+                    key.as_bytes(),
                 )
             {
                 warn!(self.logger(), "Failed to post NACK: {e}");
@@ -292,7 +321,7 @@ impl Wallet {
                 self.logger(),
                 &proxy_url,
                 &transfer_id,
-                &invoice.secret_key,
+                key.as_bytes(),
                 true,
             );
             return Ok(ScriptReceive::Refused {
@@ -306,7 +335,8 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     fn check_script_transfer(
         &self,
-        invoice: &ScriptInvoice,
+        recipient_id: &str,
+        seed: &[u8; 32],
         expected: &ExpectedTransfer,
         min_amount_sat: u64,
         min_confirmations: u8,
@@ -327,8 +357,7 @@ impl Wallet {
         else {
             refuse!("invalid sender transport endpoint");
         };
-        let Some(blinding) = Self::proxy_seal_blinding(&invoice.secret_key, &posted.sender_pk)?
-        else {
+        let Some(blinding) = Self::proxy_seal_blinding(seed, &posted.sender_pk)? else {
             refuse!("invalid sender public key");
         };
         let decrypted = general_purpose::STANDARD
@@ -338,7 +367,7 @@ impl Wallet {
                 self.decrypt_blob_with_shared_key(
                     raw,
                     Encryption::Required,
-                    &invoice.secret_key,
+                    seed,
                     &posted.sender_pk,
                     &posted.consignment_hash,
                 )
@@ -351,7 +380,7 @@ impl Wallet {
             refuse!("the consignment cannot be decoded");
         };
 
-        let script_pubkey = script_buf_from_recipient_id(invoice.recipient_id.clone())?
+        let script_pubkey = script_buf_from_recipient_id(recipient_id.to_owned())?
             .ok_or(Error::InvalidRecipientID)?;
         let matcher = ReceiveMatcher::Witness(script_pubkey, Some(blinding));
         let spent = Self::known_spent_opouts(&consignment);
@@ -438,16 +467,19 @@ impl Wallet {
     ) -> Result<bool, Error> {
         info!(self.logger(), "ACKing transfer to a script invoice...");
         self.check_online(online)?;
+        let key = invoice
+            .key
+            .open(self, Role::Invoice, &invoice.recipient_id)?;
         let ack = self.sign_and_post_ack_with(
             &ProxyClient::with_timeout(&transfer.sender_proxy, SENDER_PROXY_TIMEOUT)?,
             &transfer.transfer_id,
             true,
             &transfer.consignment_hash,
-            &invoice.secret_key,
+            key.as_bytes(),
         );
         let released = match ack {
             Ok(res) => match (res.signed_tx, res.signed_tx_hash) {
-                (Some(tx), Some(hash)) => self.released_tx(invoice, transfer, &tx, &hash)?,
+                (Some(tx), Some(hash)) => self.released_tx(key.as_bytes(), transfer, &tx, &hash)?,
                 _ => None,
             },
             // the sender of a donation may have no operation on its proxy
@@ -464,7 +496,7 @@ impl Wallet {
             self.logger(),
             &transfer.proxy_url,
             &transfer.transfer_id,
-            &invoice.secret_key,
+            key.as_bytes(),
             false,
         );
         info!(self.logger(), "ACK transfer to a script invoice completed");
@@ -489,12 +521,15 @@ impl Wallet {
         if transfer.donation {
             return Ok(false);
         }
+        let key = invoice
+            .key
+            .open(self, Role::Invoice, &invoice.recipient_id)?;
         match self.sign_and_post_ack_with(
             &ProxyClient::with_timeout(&transfer.sender_proxy, SENDER_PROXY_TIMEOUT)?,
             &transfer.transfer_id,
             false,
             &transfer.consignment_hash,
-            &invoice.secret_key,
+            key.as_bytes(),
         ) {
             Ok(_) => {}
             Err(Error::ProxyCannotChange { .. } | Error::ProxyTxAlreadyReleased) => {
@@ -506,7 +541,7 @@ impl Wallet {
             self.logger(),
             &transfer.proxy_url,
             &transfer.transfer_id,
-            &invoice.secret_key,
+            key.as_bytes(),
             true,
         );
         info!(self.logger(), "NACK transfer to a script invoice completed");
@@ -516,7 +551,7 @@ impl Wallet {
     /// The TX released by the ACK, `None` if it isn't the one of the transfer.
     fn released_tx(
         &self,
-        invoice: &ScriptInvoice,
+        seed: &[u8; 32],
         transfer: &ScriptTransfer,
         signed_tx: &str,
         signed_tx_hash: &str,
@@ -528,7 +563,7 @@ impl Wallet {
                 self.decrypt_blob_with_shared_key(
                     raw,
                     Encryption::Required,
-                    &invoice.secret_key,
+                    seed,
                     &transfer.sender_pubkey,
                     signed_tx_hash,
                 )

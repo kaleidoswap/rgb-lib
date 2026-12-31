@@ -467,6 +467,9 @@ pub(crate) struct PsbtOpPosted {
     pub(crate) transfer_id: String,
     pub(crate) proxy_url: String,
     pub(crate) deadline: u64,
+    /// No consignment could have been sent yet. Older records must be treated as posted.
+    #[serde(default)]
+    pub(crate) preparing: bool,
     #[serde(default)]
     pub(crate) released: bool,
 }
@@ -3631,6 +3634,8 @@ impl Wallet {
                 });
             }
             posted.deadline = std::cmp::max(posted.deadline, earlier.deadline);
+            // A retry can never undo a previous publication or release.
+            posted.preparing &= earlier.preparing;
             posted.released = earlier.released;
         }
         let over = posted
