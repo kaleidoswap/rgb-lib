@@ -57,7 +57,6 @@ jobs:
             echo '#import "rgb_libFFI.h"' > $framework/Headers/rgb_libFFI-umbrella.h
             printf 'framework module rgb_libFFI {\n  umbrella header "rgb_libFFI-umbrella.h"\n\n  export *\n  module * { export * }\n}\n' > $framework/Modules/module.modulemap
             cp $UNIFFI/target/aarch64-apple-$arch/release/librgblibuniffi.a $framework/rgb_libFFI
-            strip -S $framework/rgb_libFFI
           done
           mkdir -p dist
           xcodebuild -create-xcframework -framework out/ios/rgb_libFFI.framework \
@@ -96,7 +95,7 @@ jobs:
           cargo ndk --platform 24 -t arm64-v8a -t x86_64 -o "$out" build --release --lib
       - name: Generate the Kotlin binding
         run: |
-          printf '[bindings.kotlin]\npackage_name = "org.rgbtools"\ncdylib_name = "rgblibuniffi"\nandroid = true\n' > out/uniffi.toml
+          printf '[defaults.bindings.kotlin]\npackage_name = "org.rgbtools"\ncdylib_name = "rgblibuniffi"\nandroid = true\n' > out/uniffi.toml
           cargo run --manifest-path $UNIFFI/Cargo.toml --bin rgb-lib-uniffi-bindgen -- \
             generate $UNIFFI/src/rgb-lib.udl --language kotlin --no-format --config out/uniffi.toml --out-dir out/kotlin
           mkdir -p dist
